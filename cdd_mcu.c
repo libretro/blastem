@@ -63,6 +63,38 @@ void cdd_mcu_init(cdd_mcu *context, system_media *media)
 	context->current_subcode_dest = 0;
 }
 
+//Disc swap (the libretro frontend's disk control): opening the tray stops
+//whatever the drive was doing and drops the TOC; the drive reports an open
+//door until it is closed again.
+void cdd_mcu_open_tray(cdd_mcu *context)
+{
+	context->tray_disc_changed = 1;
+	context->status = DS_DOOR_OPEN;
+	context->error_status = DS_STOP;
+	context->seeking = 0;
+	context->coarse_seek = 0;
+	context->toc_valid = 0;
+}
+
+//The tray closed over the disc context->media now holds, or over none: the
+//drive starts over from the lead-in and reads the new disc's TOC, as it does
+//at power-on, so the BIOS finds a different disc and a game asking for its
+//next one sees it arrive.
+void cdd_mcu_close_tray(cdd_mcu *context)
+{
+	context->tray_disc_changed = 0;
+	context->head_pba = 0;
+	context->seek_pba = 0;
+	context->pause_pba = 0;
+	context->seeking = 0;
+	context->coarse_seek = 0;
+	context->toc_valid = 0;
+	context->error_status = DS_STOP;
+	context->requested_format = SF_NOTREADY;
+	context->status = context->media && context->media->type == MEDIA_CDROM && context->media->num_tracks
+		? DS_TOC_READ : DS_NO_DISC;
+}
+
 enum {
 	GAO_CDD_CTRL,
 	GAO_CDD_STATUS,
@@ -323,6 +355,12 @@ static void update_status(cdd_mcu *context, uint16_t *gate_array)
 			}
 			break;
 		case SF_TOCT:
+			if (context->status == DS_DOOR_OPEN) {
+				//no disc to read a TOC from while the tray is open
+				context->error_status = DS_CMD_ERROR;
+				context->requested_format = SF_ABSOLUTE;
+				break;
+			}
 			if (context->toc_valid) {
 				context->status_buffer.b.toct.first_track_high = 0;
 				context->status_buffer.b.toct.first_track_low = 1;
@@ -482,7 +520,7 @@ static void run_command(cdd_mcu *context)
 		case SF_TOCN:
 			context->requested_track = context->cmd_buffer.b.format.track_high * 10;
 			context->requested_track += context->cmd_buffer.b.format.track_low;
-			if (!context->media || context->requested_track > context->media->num_tracks) {
+			if (!context->media || context->status == DS_DOOR_OPEN || context->requested_track > context->media->num_tracks) {
 				context->requested_format = SF_ABSOLUTE;
 				context->error_status = DS_CMD_ERROR;
 				break;
@@ -580,6 +618,34 @@ static void run_command(cdd_mcu *context)
 			context->seeking = 1;
 		}
 		context->status = DS_TRACKING;
+		break;
+	//The BIOS opens the tray itself (a Model 1's motorized one) after a reset
+	//and when a game asks for another disc, and closes it when the player
+	//presses START (0x0D, 0x0C, as in Genesis Plus GX). The disc is changed
+	//through the frontend meanwhile; one that was not changed stays with its
+	//TOC, and the drive stops, as it does when the tray is never opened.
+	case CMD_DOOR_OPEN:
+		dprintf("CDD CMD: DOOR OPEN\n");
+		if (context->status != DS_DOOR_OPEN) {
+			context->tray_toc_valid = context->toc_valid;
+			context->status = DS_DOOR_OPEN;
+			context->error_status = DS_STOP;
+			context->seeking = 0;
+			context->coarse_seek = 0;
+			context->toc_valid = 0;
+			context->tray_disc_changed = 0;
+		}
+		break;
+	case CMD_DOOR_CLOSE:
+		dprintf("CDD CMD: DOOR CLOSE\n");
+		if (context->status == DS_DOOR_OPEN) {
+			if (context->tray_disc_changed) {
+				cdd_mcu_close_tray(context);
+			} else {
+				context->toc_valid = context->tray_toc_valid;
+				context->status = DS_STOP;
+			}
+		}
 		break;
 	default:
 		dprintf("CDD CMD: Unimplemented(%d)\n", context->cmd_buffer.cmd_type);
