@@ -15,6 +15,8 @@
 #include "sms.h"
 #include "cdimage.h"
 #include "vfs_file.h"
+#include "media_file.h"
+#include "cdd_mcu.h"
 
 tern_node *config;
 
@@ -480,6 +482,7 @@ static void publish_core_options(retro_environment_t re)
 }
 
 static retro_environment_t retro_environment;
+static void register_disk_control(retro_environment_t re);
 RETRO_API void retro_set_environment(retro_environment_t re)
 {
 	retro_environment = re;
@@ -525,6 +528,8 @@ RETRO_API void retro_set_environment(retro_environment_t re)
 	re(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void *)scio);
 
 	publish_core_options(re);
+
+	register_disk_control(re);
 
 	//Everything we open by name - CD images and each track file a cue sheet
 	//points at, compressed ROMs, the Sega CD and 32X BIOS - goes through the
@@ -721,7 +726,7 @@ RETRO_API void retro_get_system_info(struct retro_system_info *info)
 	//gz and vgz are absent from the content info override for the same reason as
 	//smd: they only decompress on the need_fullpath path, where romopen() is a
 	//gzopen(). Handed over as data they would be loaded as raw deflate streams.
-	info->valid_extensions = "md|gen|smd|32x|sms|gg|sg|sg1|sc|sc3|sf7|col|cue|toc|iso|chd|vgm|vgz|flac|wav|bin|rom|gz";
+	info->valid_extensions = "md|gen|smd|32x|sms|gg|sg|sg1|sc|sc3|sf7|col|cue|toc|iso|chd|m3u|vgm|vgz|flac|wav|bin|rom|gz";
 	info->need_fullpath = 1;
 	info->block_extract = 0;
 }
@@ -1089,8 +1094,10 @@ static uint8_t sh2_bios_usable(const char *key, const char *fallback)
 //retro_unload_game() is not called either, so the buffer it left behind has to
 //be released here - it is the whole file, which is exactly the case worth not
 //leaking.
+static void discs_clear(void);
 static void release_media(void)
 {
+	discs_clear();
 	free(media.dir);
 	free(media.name);
 	free(media.extension);
@@ -1101,6 +1108,276 @@ static void release_media(void)
 /* Loads a game. */
 static system_type stype;
 static bool load_game(const struct retro_game_info *game);
+
+//Disc swap for the Sega CD (the frontend's disk control): the discs of a game
+//come from an .m3u playlist, one image per line, or are the one image loaded,
+//and more can be added from the frontend. Ejecting opens the drive's tray;
+//closing it loads the image chosen meanwhile into the same media the drive
+//reads from, and the drive reads the new disc's TOC (cdd_mcu_close_tray).
+static char **disc_paths;
+static unsigned disc_count, disc_index, disc_loaded;
+static bool disc_ejected;
+static unsigned initial_disc_index;
+static char *initial_disc_path;
+//the path the media was loaded from: load_media() keeps it as orig_path
+static char *disc_media_path;
+
+static void discs_clear(void)
+{
+	for (unsigned i = 0; i < disc_count; i++)
+	{
+		free(disc_paths[i]);
+	}
+	free(disc_paths);
+	disc_paths = NULL;
+	disc_count = disc_index = disc_loaded = 0;
+	disc_ejected = false;
+}
+
+static void discs_add(const char *path)
+{
+	disc_paths = realloc(disc_paths, (disc_count + 1) * sizeof(*disc_paths));
+	disc_paths[disc_count++] = path ? strdup(path) : NULL;
+}
+
+//The images an .m3u names, relative to its own directory unless absolute;
+//blank lines and #comments are skipped.
+static bool discs_from_m3u(const char *m3u)
+{
+	media_file *f = media_fopen(m3u, "rb");
+	if (!f) {
+		return false;
+	}
+	long size = media_file_size(f);
+	char *text = calloc(1, size > 0 ? size + 1 : 1);
+	long got = size > 0 ? media_fread(text, 1, size, f) : 0;
+	media_fclose(f);
+	text[got > 0 ? got : 0] = 0;
+	char *dir = path_dirname(m3u);
+	for (char *line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n"))
+	{
+		while (*line == ' ' || *line == '\t') {
+			line++;
+		}
+		size_t len = strlen(line);
+		while (len && (line[len - 1] == ' ' || line[len - 1] == '\t')) {
+			line[--len] = 0;
+		}
+		if (!len || *line == '#') {
+			continue;
+		}
+		if (is_absolute_path(line) || !dir) {
+			discs_add(line);
+		} else {
+			char *full = path_append(dir, line);
+			discs_add(full);
+			free(full);
+		}
+	}
+	free(dir);
+	free(text);
+	return disc_count > 0;
+}
+
+static cdd_mcu *disc_drive(void)
+{
+	if (!current_system || (stype != SYSTEM_SEGACD && stype != SYSTEM_32XCD)) {
+		return NULL;
+	}
+	segacd_context *cd = ((genesis_context *)current_system)->expansion;
+	return cd ? &cd->cdd : NULL;
+}
+
+//cdimage_free() leaves the track files open; a cue sheet's tracks often share
+//one file
+static void close_disc_files(system_media *m)
+{
+	if (m->type != MEDIA_CDROM || !m->tracks) {
+		return;
+	}
+	for (uint32_t i = 0; i < m->num_tracks; i++)
+	{
+		media_file *f = m->tracks[i].f;
+		if (!f) {
+			continue;
+		}
+		uint8_t seen = 0;
+		for (uint32_t j = 0; j < i && !seen; j++)
+		{
+			seen = m->tracks[j].f == f;
+		}
+		if (!seen) {
+			media_fclose(f);
+		}
+	}
+}
+
+//Replaces the disc in the media the drive reads from with image index, or
+//with none when it cannot be read or index is past the last one.
+static void insert_disc(unsigned index)
+{
+	system_media fresh;
+	memset(&fresh, 0, sizeof(fresh));
+	char *path = index < disc_count && disc_paths[index] ? strdup(disc_paths[index]) : NULL;
+	bool ok = false;
+	if (path) {
+		system_type t = SYSTEM_UNKNOWN;
+		ok = load_media(path, &fresh, &t) && fresh.type == MEDIA_CDROM && fresh.num_tracks;
+		if (!ok) {
+			warning("Could not load disc image %s\n", path);
+			close_disc_files(&fresh);
+			cdimage_free(&fresh);
+			free(fresh.dir);
+			free(fresh.name);
+			free(fresh.extension);
+			free(path);
+			path = NULL;
+		}
+	}
+	close_disc_files(&media);
+	cdimage_free(&media);
+	free(media.dir);
+	free(media.name);
+	free(media.extension);
+	free(disc_media_path);
+	disc_media_path = path;
+	if (ok) {
+		media = fresh;
+	} else {
+		memset(&media, 0, sizeof(media));
+	}
+	disc_loaded = index;
+}
+
+static bool RETRO_CALLCONV dc_set_eject_state(bool ejected)
+{
+	cdd_mcu *drive = disc_drive();
+	if (!drive) {
+		return false;
+	}
+	if (ejected == disc_ejected) {
+		return true;
+	}
+	if (ejected) {
+		cdd_mcu_open_tray(drive);
+	} else {
+		if (disc_index != disc_loaded) {
+			insert_disc(disc_index);
+		}
+		cdd_mcu_close_tray(drive);
+	}
+	disc_ejected = ejected;
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_get_eject_state(void)
+{
+	return disc_ejected;
+}
+
+static unsigned RETRO_CALLCONV dc_get_image_index(void)
+{
+	return disc_index;
+}
+
+//index == the number of images: no disc
+static bool RETRO_CALLCONV dc_set_image_index(unsigned index)
+{
+	if (!disc_ejected || index > disc_count) {
+		return false;
+	}
+	disc_index = index;
+	return true;
+}
+
+static unsigned RETRO_CALLCONV dc_get_num_images(void)
+{
+	return disc_count;
+}
+
+static bool RETRO_CALLCONV dc_replace_image_index(unsigned index, const struct retro_game_info *info)
+{
+	if (index >= disc_count) {
+		return false;
+	}
+	free(disc_paths[index]);
+	if (info && info->path) {
+		disc_paths[index] = strdup(info->path);
+		if (index == disc_loaded) {
+			//the drive still holds the old image: closing the tray loads this one
+			disc_loaded = disc_count + 1;
+		}
+		return true;
+	}
+	//removed: the ones after it move up
+	memmove(disc_paths + index, disc_paths + index + 1, (disc_count - index - 1) * sizeof(*disc_paths));
+	disc_count--;
+	if (disc_index > index || disc_index > disc_count) {
+		disc_index--;
+	}
+	if (disc_loaded > index && disc_loaded <= disc_count) {
+		disc_loaded--;
+	} else if (disc_loaded == index) {
+		disc_loaded = disc_count + 1;
+	}
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_add_image_index(void)
+{
+	if (!disc_drive()) {
+		return false;
+	}
+	discs_add(NULL);
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_set_initial_image(unsigned index, const char *path)
+{
+	initial_disc_index = index;
+	free(initial_disc_path);
+	initial_disc_path = path ? strdup(path) : NULL;
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_get_image_path(unsigned index, char *path, size_t len)
+{
+	if (index >= disc_count || !disc_paths[index] || !len) {
+		return false;
+	}
+	snprintf(path, len, "%s", disc_paths[index]);
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_get_image_label(unsigned index, char *label, size_t len)
+{
+	if (index >= disc_count || !disc_paths[index] || !len) {
+		return false;
+	}
+	char *name = basename_no_extension(disc_paths[index]);
+	snprintf(label, len, "%s", name ? name : disc_paths[index]);
+	free(name);
+	return true;
+}
+
+static void register_disk_control(retro_environment_t re)
+{
+	static struct retro_disk_control_ext_callback ext = {
+		dc_set_eject_state, dc_get_eject_state, dc_get_image_index, dc_set_image_index,
+		dc_get_num_images, dc_replace_image_index, dc_add_image_index,
+		dc_set_initial_image, dc_get_image_path, dc_get_image_label
+	};
+	static struct retro_disk_control_callback basic = {
+		dc_set_eject_state, dc_get_eject_state, dc_get_image_index, dc_set_image_index,
+		dc_get_num_images, dc_replace_image_index, dc_add_image_index
+	};
+	unsigned version = 0;
+	if (re(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &version) && version >= 1) {
+		re(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &ext);
+	} else {
+		re(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &basic);
+	}
+}
 RETRO_API bool retro_load_game(const struct retro_game_info *game)
 {
 	last_warning[0] = 0;
@@ -1126,8 +1403,32 @@ static bool load_game(const struct retro_game_info *game)
 	}
 	fatal_recover_valid = 1;
 	apply_core_options();
+	//the disc to start with: the playlist's first, or the one the frontend
+	//asked for (set_initial_image) if it is still at that place
+	const char *load_path = game->path;
+	discs_clear();
 	if (game->path) {
 		char *ext = path_extension(game->path);
+		uint8_t m3u = ext && !strcasecmp(ext, "m3u");
+		free(ext);
+		if (m3u) {
+			if (!discs_from_m3u(game->path)) {
+				warning("%s names no disc images\n", game->path);
+				fatal_recover_valid = 0;
+				return 0;
+			}
+			if (initial_disc_path && initial_disc_index < disc_count && disc_paths[initial_disc_index]
+				&& !strcmp(initial_disc_path, disc_paths[initial_disc_index])) {
+				disc_index = initial_disc_index;
+			}
+			load_path = disc_paths[disc_index];
+		} else {
+			discs_add(game->path);
+		}
+		disc_loaded = disc_index;
+	}
+	if (load_path) {
+		char *ext = path_extension(load_path);
 		uint8_t unsupported = is_unsupported_disc_format(ext);
 		free(ext);
 		if (unsupported) {
@@ -1147,7 +1448,9 @@ static bool load_game(const struct retro_game_info *game)
 		memcpy(media.buffer, game->data, game->size);
 		media.size = game->size;
 	} else {
-		load_media((char *)game->path, &media, &stype);
+		free(disc_media_path);
+		disc_media_path = strdup(load_path);
+		load_media(disc_media_path, &media, &stype);
 	}
 	//Same precedence as blastem.c: an explicit choice wins over whatever load_media()
 	//worked out, and detection only runs when nothing has been decided yet.
@@ -1200,6 +1503,10 @@ static bool load_game(const struct retro_game_info *game)
 	}
 	sram_view_setup();
 	bram_setup();
+	//only a disc can be swapped
+	if (stype != SYSTEM_SEGACD && stype != SYSTEM_32XCD) {
+		discs_clear();
+	}
 
 	return 1;
 }
@@ -1215,6 +1522,10 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
 RETRO_API void retro_unload_game(void)
 {
 	dc_primed = 0;
+	discs_clear();
+	free(initial_disc_path);
+	initial_disc_path = NULL;
+	initial_disc_index = 0;
 	free(media.dir);
 	free(media.name);
 	free(media.extension);
