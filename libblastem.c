@@ -11,10 +11,13 @@
 #include "render.h"
 #include "io.h"
 #include "genesis.h"
+#include "segacd.h"
 #include "sms.h"
 #include "cdimage.h"
 #include "vfs_file.h"
 #include "megawifi.h"
+#include "media_file.h"
+#include "cdd_mcu.h"
 
 tern_node *config;
 
@@ -169,6 +172,33 @@ static const struct retro_core_option_value cdda_gain_values[] = {
 	{ "-9.5", "-9.5 dB" },
 	GAIN_VALUES_TAIL
 };
+//The three Sega CD backup RAM options are Genesis Plus GX's, with its values,
+//labels and defaults, so that a player moving between the two cores finds the
+//same choices and the same files.
+static const struct retro_core_option_value scd_system_bram_values[] = {
+	{ "per bios", "Per-BIOS" },
+	{ "per game", "Per-Game" },
+	{ NULL, NULL }
+};
+static const struct retro_core_option_value scd_cart_bram_values[] = {
+	{ "per cart", "Per-Cart" },
+	{ "per game", "Per-Game" },
+	{ NULL, NULL }
+};
+//Genesis Plus GX's default, 4meg, comes first here because the first entry is
+//the default; the rest are in its order. scd_cart_size_ids maps them onto
+//system\0bram_cart_size_id\0, where the cartridge holds 0x2000 << id bytes.
+static const struct retro_core_option_value scd_cart_size_values[] = {
+	{ "4meg", "4Mbit" },
+	{ "disabled", "Disabled" },
+	{ "128k", "128Kbit" },
+	{ "256k", "256Kbit" },
+	{ "512k", "512Kbit" },
+	{ "1meg", "1Mbit" },
+	{ "2meg", "2Mbit" },
+	{ NULL, NULL }
+};
+static const char *scd_cart_size_ids[] = { "6", "none", "1", "2", "3", "4", "5" };
 static const struct retro_core_option_value fm_dac_values[] = {
 	{ "auto", "Default for model" },
 	{ "zero_offset", "Zero offset (discrete YM2612)" },
@@ -216,6 +246,21 @@ static const core_option core_options[] = {
 		"blastem_megawifi", "MegaWiFi",
 		"Emulate the MegaWiFi cartridge hardware, which lets software make its own connections to the internet. Only turn this on for software you trust.",
 		"system", "system\0megawifi\0", off_on_values
+	},
+	{
+		"blastem_scd_system_bram", "CD System BRAM (Requires Restart)",
+		"When running Sega CD/Mega-CD content, specifies whether to share a single save file between all games from a specific region (Per-BIOS, scd_U/E/J.brm) or to create a separate save file for each game (Per-Game). The files are the ones Genesis Plus GX uses, so the two cores share them. Note that the Sega CD/Mega-CD has limited internal storage, sufficient only for a handful of titles.",
+		"system", NULL, scd_system_bram_values
+	},
+	{
+		"blastem_scd_cart_bram", "CD Backup Cart BRAM (Requires Restart)",
+		"When running Sega CD/Mega-CD content, specifies whether to share a single backup RAM cart for all games (Per-Cart) or to create a separate backup RAM cart for each game (Per-Game). The files are the ones Genesis Plus GX uses, so the two cores share them.",
+		"system", NULL, scd_cart_bram_values
+	},
+	{
+		"blastem_scd_cart_size", "CD Backup Cart BRAM Size (Requires Restart)",
+		"Sets the backup RAM cart size when running Sega CD/Mega-CD content. Useful when setting the backup RAM cart to Per-Game to avoid multiple larger cart sizes. Use the size Genesis Plus GX is set to for the two cores to share the cart file.",
+		"system", NULL, scd_cart_size_values
 	},
 	{
 		"blastem_io_1", "Port 1 Device",
@@ -438,6 +483,7 @@ static void publish_core_options(retro_environment_t re)
 }
 
 static retro_environment_t retro_environment;
+static void register_disk_control(retro_environment_t re);
 RETRO_API void retro_set_environment(retro_environment_t re)
 {
 	retro_environment = re;
@@ -483,6 +529,8 @@ RETRO_API void retro_set_environment(retro_environment_t re)
 	re(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void *)scio);
 
 	publish_core_options(re);
+
+	register_disk_control(re);
 
 	//Everything we open by name - CD images and each track file a cue sheet
 	//points at, compressed ROMs, the Sega CD and 32X BIOS - goes through the
@@ -679,7 +727,7 @@ RETRO_API void retro_get_system_info(struct retro_system_info *info)
 	//gz and vgz are absent from the content info override for the same reason as
 	//smd: they only decompress on the need_fullpath path, where romopen() is a
 	//gzopen(). Handed over as data they would be loaded as raw deflate streams.
-	info->valid_extensions = "md|gen|smd|32x|sms|gg|sg|sg1|sc|sc3|sf7|col|cue|toc|iso|chd|vgm|vgz|flac|wav|bin|rom|gz";
+	info->valid_extensions = "md|gen|smd|32x|sms|gg|sg|sg1|sc|sc3|sf7|col|cue|toc|iso|chd|m3u|vgm|vgz|flac|wav|bin|rom|gz";
 	info->need_fullpath = 1;
 	info->block_extract = 0;
 }
@@ -716,6 +764,17 @@ static void apply_core_options(void)
 		//anywhere else once it has been replaced.
 		config = tern_insert_path(config, (char *)opt->config_path, (tern_val){.ptrval = strdup(value)}, TVAL_PTR);
 	}
+	//Genesis Plus GX's values for the cart size are not what the emulator reads
+	const char *cart_size = core_option_value("blastem_scd_cart_size");
+	const char *cart_id = scd_cart_size_ids[0];
+	for (size_t i = 0; cart_size && scd_cart_size_values[i].value; i++)
+	{
+		if (!strcmp(cart_size, scd_cart_size_values[i].value)) {
+			cart_id = scd_cart_size_ids[i];
+			break;
+		}
+	}
+	config = tern_insert_path(config, "system\0bram_cart_size_id\0", (tern_val){.ptrval = strdup(cart_id)}, TVAL_PTR);
 }
 
 static vid_std video_standard;
@@ -824,6 +883,17 @@ RETRO_API void retro_reset(void)
  */
 static uint8_t started;
 static void poll_input(void);
+//cartridge SRAM in the layout the frontend sees, see sram_view_system() below
+static uint8_t *sram_view;
+static uint32_t sram_view_size;
+static uint8_t sram_view_loaded;
+static char *sram_file_dir, *sram_file_name;
+static void sram_view_setup(void);
+static void sram_view_first_frame(void);
+static void sram_view_export(void);
+static void bram_setup(void);
+static void bram_save_if_changed(uint8_t now);
+static void bram_close(void);
 RETRO_API void retro_run(void)
 {
 	bool options_updated = false;
@@ -841,6 +911,8 @@ RETRO_API void retro_run(void)
 			current_system->config_updated(current_system);
 		}
 	}
+	//the frontend has loaded the .srm by now
+	sram_view_first_frame();
 	//once per frame, before the machine that will read it runs
 	poll_input();
 	frame_presented = 0;
@@ -858,6 +930,8 @@ RETRO_API void retro_run(void)
 		present_framebuffer(render_get_active_framebuffer(), LINEBUF_SIZE);
 	}
 	flush_audio();
+	sram_view_export();
+	bram_save_if_changed(0);
 }
 
 /* Returns the amount of data the implementation requires to serialize
@@ -1021,8 +1095,10 @@ static uint8_t sh2_bios_usable(const char *key, const char *fallback)
 //retro_unload_game() is not called either, so the buffer it left behind has to
 //be released here - it is the whole file, which is exactly the case worth not
 //leaking.
+static void discs_clear(void);
 static void release_media(void)
 {
+	discs_clear();
 	free(media.dir);
 	free(media.name);
 	free(media.extension);
@@ -1033,6 +1109,276 @@ static void release_media(void)
 /* Loads a game. */
 static system_type stype;
 static bool load_game(const struct retro_game_info *game);
+
+//Disc swap for the Sega CD (the frontend's disk control): the discs of a game
+//come from an .m3u playlist, one image per line, or are the one image loaded,
+//and more can be added from the frontend. Ejecting opens the drive's tray;
+//closing it loads the image chosen meanwhile into the same media the drive
+//reads from, and the drive reads the new disc's TOC (cdd_mcu_close_tray).
+static char **disc_paths;
+static unsigned disc_count, disc_index, disc_loaded;
+static bool disc_ejected;
+static unsigned initial_disc_index;
+static char *initial_disc_path;
+//the path the media was loaded from: load_media() keeps it as orig_path
+static char *disc_media_path;
+
+static void discs_clear(void)
+{
+	for (unsigned i = 0; i < disc_count; i++)
+	{
+		free(disc_paths[i]);
+	}
+	free(disc_paths);
+	disc_paths = NULL;
+	disc_count = disc_index = disc_loaded = 0;
+	disc_ejected = false;
+}
+
+static void discs_add(const char *path)
+{
+	disc_paths = realloc(disc_paths, (disc_count + 1) * sizeof(*disc_paths));
+	disc_paths[disc_count++] = path ? strdup(path) : NULL;
+}
+
+//The images an .m3u names, relative to its own directory unless absolute;
+//blank lines and #comments are skipped.
+static bool discs_from_m3u(const char *m3u)
+{
+	media_file *f = media_fopen(m3u, "rb");
+	if (!f) {
+		return false;
+	}
+	long size = media_file_size(f);
+	char *text = calloc(1, size > 0 ? size + 1 : 1);
+	long got = size > 0 ? media_fread(text, 1, size, f) : 0;
+	media_fclose(f);
+	text[got > 0 ? got : 0] = 0;
+	char *dir = path_dirname(m3u);
+	for (char *line = strtok(text, "\r\n"); line; line = strtok(NULL, "\r\n"))
+	{
+		while (*line == ' ' || *line == '\t') {
+			line++;
+		}
+		size_t len = strlen(line);
+		while (len && (line[len - 1] == ' ' || line[len - 1] == '\t')) {
+			line[--len] = 0;
+		}
+		if (!len || *line == '#') {
+			continue;
+		}
+		if (is_absolute_path(line) || !dir) {
+			discs_add(line);
+		} else {
+			char *full = path_append(dir, line);
+			discs_add(full);
+			free(full);
+		}
+	}
+	free(dir);
+	free(text);
+	return disc_count > 0;
+}
+
+static cdd_mcu *disc_drive(void)
+{
+	if (!current_system || (stype != SYSTEM_SEGACD && stype != SYSTEM_32XCD)) {
+		return NULL;
+	}
+	segacd_context *cd = ((genesis_context *)current_system)->expansion;
+	return cd ? &cd->cdd : NULL;
+}
+
+//cdimage_free() leaves the track files open; a cue sheet's tracks often share
+//one file
+static void close_disc_files(system_media *m)
+{
+	if (m->type != MEDIA_CDROM || !m->tracks) {
+		return;
+	}
+	for (uint32_t i = 0; i < m->num_tracks; i++)
+	{
+		media_file *f = m->tracks[i].f;
+		if (!f) {
+			continue;
+		}
+		uint8_t seen = 0;
+		for (uint32_t j = 0; j < i && !seen; j++)
+		{
+			seen = m->tracks[j].f == f;
+		}
+		if (!seen) {
+			media_fclose(f);
+		}
+	}
+}
+
+//Replaces the disc in the media the drive reads from with image index, or
+//with none when it cannot be read or index is past the last one.
+static void insert_disc(unsigned index)
+{
+	system_media fresh;
+	memset(&fresh, 0, sizeof(fresh));
+	char *path = index < disc_count && disc_paths[index] ? strdup(disc_paths[index]) : NULL;
+	bool ok = false;
+	if (path) {
+		system_type t = SYSTEM_UNKNOWN;
+		ok = load_media(path, &fresh, &t) && fresh.type == MEDIA_CDROM && fresh.num_tracks;
+		if (!ok) {
+			warning("Could not load disc image %s\n", path);
+			close_disc_files(&fresh);
+			cdimage_free(&fresh);
+			free(fresh.dir);
+			free(fresh.name);
+			free(fresh.extension);
+			free(path);
+			path = NULL;
+		}
+	}
+	close_disc_files(&media);
+	cdimage_free(&media);
+	free(media.dir);
+	free(media.name);
+	free(media.extension);
+	free(disc_media_path);
+	disc_media_path = path;
+	if (ok) {
+		media = fresh;
+	} else {
+		memset(&media, 0, sizeof(media));
+	}
+	disc_loaded = index;
+}
+
+static bool RETRO_CALLCONV dc_set_eject_state(bool ejected)
+{
+	cdd_mcu *drive = disc_drive();
+	if (!drive) {
+		return false;
+	}
+	if (ejected == disc_ejected) {
+		return true;
+	}
+	if (ejected) {
+		cdd_mcu_open_tray(drive);
+	} else {
+		if (disc_index != disc_loaded) {
+			insert_disc(disc_index);
+		}
+		cdd_mcu_close_tray(drive);
+	}
+	disc_ejected = ejected;
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_get_eject_state(void)
+{
+	return disc_ejected;
+}
+
+static unsigned RETRO_CALLCONV dc_get_image_index(void)
+{
+	return disc_index;
+}
+
+//index == the number of images: no disc
+static bool RETRO_CALLCONV dc_set_image_index(unsigned index)
+{
+	if (!disc_ejected || index > disc_count) {
+		return false;
+	}
+	disc_index = index;
+	return true;
+}
+
+static unsigned RETRO_CALLCONV dc_get_num_images(void)
+{
+	return disc_count;
+}
+
+static bool RETRO_CALLCONV dc_replace_image_index(unsigned index, const struct retro_game_info *info)
+{
+	if (index >= disc_count) {
+		return false;
+	}
+	free(disc_paths[index]);
+	if (info && info->path) {
+		disc_paths[index] = strdup(info->path);
+		if (index == disc_loaded) {
+			//the drive still holds the old image: closing the tray loads this one
+			disc_loaded = disc_count + 1;
+		}
+		return true;
+	}
+	//removed: the ones after it move up
+	memmove(disc_paths + index, disc_paths + index + 1, (disc_count - index - 1) * sizeof(*disc_paths));
+	disc_count--;
+	if (disc_index > index || disc_index > disc_count) {
+		disc_index--;
+	}
+	if (disc_loaded > index && disc_loaded <= disc_count) {
+		disc_loaded--;
+	} else if (disc_loaded == index) {
+		disc_loaded = disc_count + 1;
+	}
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_add_image_index(void)
+{
+	if (!disc_drive()) {
+		return false;
+	}
+	discs_add(NULL);
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_set_initial_image(unsigned index, const char *path)
+{
+	initial_disc_index = index;
+	free(initial_disc_path);
+	initial_disc_path = path ? strdup(path) : NULL;
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_get_image_path(unsigned index, char *path, size_t len)
+{
+	if (index >= disc_count || !disc_paths[index] || !len) {
+		return false;
+	}
+	snprintf(path, len, "%s", disc_paths[index]);
+	return true;
+}
+
+static bool RETRO_CALLCONV dc_get_image_label(unsigned index, char *label, size_t len)
+{
+	if (index >= disc_count || !disc_paths[index] || !len) {
+		return false;
+	}
+	char *name = basename_no_extension(disc_paths[index]);
+	snprintf(label, len, "%s", name ? name : disc_paths[index]);
+	free(name);
+	return true;
+}
+
+static void register_disk_control(retro_environment_t re)
+{
+	static struct retro_disk_control_ext_callback ext = {
+		dc_set_eject_state, dc_get_eject_state, dc_get_image_index, dc_set_image_index,
+		dc_get_num_images, dc_replace_image_index, dc_add_image_index,
+		dc_set_initial_image, dc_get_image_path, dc_get_image_label
+	};
+	static struct retro_disk_control_callback basic = {
+		dc_set_eject_state, dc_get_eject_state, dc_get_image_index, dc_set_image_index,
+		dc_get_num_images, dc_replace_image_index, dc_add_image_index
+	};
+	unsigned version = 0;
+	if (re(RETRO_ENVIRONMENT_GET_DISK_CONTROL_INTERFACE_VERSION, &version) && version >= 1) {
+		re(RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE, &ext);
+	} else {
+		re(RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE, &basic);
+	}
+}
 RETRO_API bool retro_load_game(const struct retro_game_info *game)
 {
 	last_warning[0] = 0;
@@ -1075,8 +1421,32 @@ static bool load_game(const struct retro_game_info *game)
 	}
 	fatal_recover_valid = 1;
 	apply_core_options();
+	//the disc to start with: the playlist's first, or the one the frontend
+	//asked for (set_initial_image) if it is still at that place
+	const char *load_path = game->path;
+	discs_clear();
 	if (game->path) {
 		char *ext = path_extension(game->path);
+		uint8_t m3u = ext && !strcasecmp(ext, "m3u");
+		free(ext);
+		if (m3u) {
+			if (!discs_from_m3u(game->path)) {
+				warning("%s names no disc images\n", game->path);
+				fatal_recover_valid = 0;
+				return 0;
+			}
+			if (initial_disc_path && initial_disc_index < disc_count && disc_paths[initial_disc_index]
+				&& !strcmp(initial_disc_path, disc_paths[initial_disc_index])) {
+				disc_index = initial_disc_index;
+			}
+			load_path = disc_paths[disc_index];
+		} else {
+			discs_add(game->path);
+		}
+		disc_loaded = disc_index;
+	}
+	if (load_path) {
+		char *ext = path_extension(load_path);
 		uint8_t unsupported = is_unsupported_disc_format(ext);
 		free(ext);
 		if (unsupported) {
@@ -1096,7 +1466,9 @@ static bool load_game(const struct retro_game_info *game)
 		memcpy(media.buffer, game->data, game->size);
 		media.size = game->size;
 	} else {
-		load_media((char *)game->path, &media, &stype);
+		free(disc_media_path);
+		disc_media_path = strdup(load_path);
+		load_media(disc_media_path, &media, &stype);
 	}
 	//Same precedence as blastem.c: an explicit choice wins over whatever load_media()
 	//worked out, and detection only runs when nothing has been decided yet.
@@ -1133,6 +1505,27 @@ static bool load_game(const struct retro_game_info *game)
 	retro_environment(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format);
 
 	update_av_info();
+	//RetroArch names the .srm after the content file, and for a game inside an
+	//archive after the archive: "dir/game.zip#game.md" saves as "game.srm"
+	free(sram_file_dir);
+	free(sram_file_name);
+	sram_file_dir = sram_file_name = NULL;
+	if (game->path) {
+		char *outer = strdup(game->path);
+		char *hash = strchr(outer, '#');
+		if (hash) {
+			*hash = 0;
+		}
+		sram_file_dir = path_dirname(outer);
+		sram_file_name = basename_no_extension(outer);
+		free(outer);
+	}
+	sram_view_setup();
+	bram_setup();
+	//only a disc can be swapped
+	if (stype != SYSTEM_SEGACD && stype != SYSTEM_32XCD) {
+		discs_clear();
+	}
 
 	return 1;
 }
@@ -1148,17 +1541,345 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
 RETRO_API void retro_unload_game(void)
 {
 	dc_primed = 0;
+	discs_clear();
+	free(initial_disc_path);
+	initial_disc_path = NULL;
+	initial_disc_index = 0;
 	free(media.dir);
 	free(media.name);
 	free(media.extension);
 	media.dir = media.name = media.extension = NULL;
 	//buffer is freed by the context
 	media.buffer = NULL;
+	//before the context frees the memory it points at
+	bram_close();
 	current_system->free_context(current_system);
 	current_system = NULL;
+	free(sram_view);
+	sram_view = NULL;
+	sram_view_size = 0;
+	sram_view_loaded = 0;
+	free(sram_file_dir);
+	free(sram_file_name);
+	sram_file_dir = sram_file_name = NULL;
 	//the next system loaded has never run, so retro_run() must start it rather
 	//than resume it; resuming would enter the recompiler at a NULL resume_pc
 	started = 0;
+}
+
+//Cartridge SRAM as the frontend sees it, laid out the way Genesis Plus GX lays
+//it out, so a .srm moves between the two cores (and EmulatorJS, which runs
+//Genesis Plus GX) unchanged. Byte N of the file is the byte at cartridge
+//address (start & ~mask) + N:
+// - 8-bit SRAM on odd (or even) addresses keeps its bytes at those offsets with
+//   a 0xFF filler byte in between; BlastEm itself packs them to half the size.
+// - 16-bit SRAM is in the cartridge's big-endian byte order; BlastEm keeps it
+//   as host-order words.
+//The machine keeps working on its own buffer. This copy is filled from it after
+//every frame and read back into it once, before the first frame, which is after
+//the frontend has loaded the .srm. Saves of other kinds (EEPROM, NOR flash) and
+//the standalone emulator's save files are not touched.
+static genesis_context *sram_view_system(void)
+{
+	if (stype != SYSTEM_GENESIS || !current_system) {
+		return NULL;
+	}
+	genesis_context *gen = (genesis_context *)current_system;
+	if (!gen->save_storage || !gen->save_size) {
+		return NULL;
+	}
+	if (gen->save_type != RAM_FLAG_ODD && gen->save_type != RAM_FLAG_EVEN && gen->save_type != RAM_FLAG_BOTH) {
+		return NULL;
+	}
+	return gen;
+}
+
+//byte `offset` of the view ↔ the machine's buffer; NULL for a filler byte
+static uint8_t *sram_machine_byte(genesis_context *gen, uint32_t offset)
+{
+	switch (gen->save_type)
+	{
+	case RAM_FLAG_ODD:
+		return (offset & 1) ? gen->save_storage + (offset >> 1) : NULL;
+	case RAM_FLAG_EVEN:
+		return (offset & 1) ? NULL : gen->save_storage + (offset >> 1);
+	default:
+		//host-order (little-endian) words, see read_sram_b in sega_mapper.c
+		return gen->save_storage + (offset ^ 1);
+	}
+}
+
+static void sram_view_export(void)
+{
+	genesis_context *gen = sram_view_system();
+	if (!gen || !sram_view) {
+		return;
+	}
+	for (uint32_t i = 0; i < sram_view_size; i++)
+	{
+		uint8_t *b = sram_machine_byte(gen, i);
+		if (b) {
+			sram_view[i] = *b;
+		}
+	}
+}
+
+static void sram_view_import(void)
+{
+	genesis_context *gen = sram_view_system();
+	if (!gen || !sram_view) {
+		return;
+	}
+	for (uint32_t i = 0; i < sram_view_size; i++)
+	{
+		uint8_t *b = sram_machine_byte(gen, i);
+		if (b) {
+			*b = sram_view[i];
+		}
+	}
+}
+
+static void sram_view_setup(void)
+{
+	free(sram_view);
+	sram_view = NULL;
+	sram_view_size = 0;
+	sram_view_loaded = 0;
+	genesis_context *gen = sram_view_system();
+	if (!gen) {
+		return;
+	}
+	sram_view_size = gen->save_type == RAM_FLAG_BOTH ? gen->save_size : gen->save_size * 2;
+	sram_view = malloc(sram_view_size);
+	memset(sram_view, 0xFF, sram_view_size);
+	sram_view_export();
+}
+
+//A .srm written by this core before the change is the machine's own buffer:
+//half the size for 8-bit SRAM. Read such a file straight into the machine; the
+//frontend writes it back in the new layout the next time it saves.
+//16-bit SRAM had the same size in both layouts, so an old file of that kind
+//cannot be told apart and is read as the new layout.
+static uint8_t sram_load_old_file(genesis_context *gen)
+{
+	if (gen->save_type == RAM_FLAG_BOTH || !sram_file_name) {
+		return 0;
+	}
+	const char *dirs[2] = { NULL, sram_file_dir };
+	retro_environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dirs[0]);
+	for (int i = 0; i < 2; i++)
+	{
+		if (!dirs[i] || !dirs[i][0]) {
+			continue;
+		}
+		char *path = alloc_concat_m(4, (char const *[]){ dirs[i], PATH_SEP, sram_file_name, ".srm" });
+		FILE *f = fopen(path, "rb");
+		free(path);
+		if (!f) {
+			continue;
+		}
+		long size = file_size(f);
+		uint8_t converted = 0;
+		if (size == gen->save_size && fread(gen->save_storage, 1, gen->save_size, f) == gen->save_size) {
+			converted = 1;
+		}
+		fclose(f);
+		if (converted) {
+			memset(sram_view, 0xFF, sram_view_size);
+			sram_view_export();
+			static char message[] = "BlastEm: converted the save file to the shared Genesis save format";
+			struct retro_message msg = { message, 300 };
+			retro_environment(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+			fprintf(stderr, "%s\n", message);
+		}
+		//the first file found is the one the frontend loaded
+		return converted;
+	}
+	return 0;
+}
+
+static void sram_view_first_frame(void)
+{
+	if (sram_view_loaded) {
+		return;
+	}
+	sram_view_loaded = 1;
+	genesis_context *gen = sram_view_system();
+	if (!gen || !sram_view) {
+		return;
+	}
+	if (!sram_load_old_file(gen)) {
+		sram_view_import();
+	}
+}
+
+//Sega CD backup RAM: the 8 KB inside the console and the RAM cartridge. The
+//standalone emulator loads, formats and saves them in genesis.c's load_save() and
+//persist_save(), which this build never calls, so here the core does it with
+//Genesis Plus GX's file names in the save directory. Both cores keep the memory
+//packed (one byte per word) with the same format block, so the files are shared.
+//They are written when the game is unloaded and, while it runs, about once a
+//second after they change.
+#define BRAM_INTERNAL_SIZE (8 * 1024)
+#define BRAM_CHECK_FRAMES 60
+//the last 0x20 bytes of a formatted backup RAM, whatever its size
+static const char bram_signature[0x20] = "SEGA_CD_ROM\0\001\0\0\0RAM_CARTRIDGE___";
+
+typedef struct {
+	uint8_t  *memory; //the emulator's buffer
+	uint32_t size;
+	char     *path;   //NULL: not saved
+	uint8_t  *saved;  //what the file holds, to see changes
+} bram_file;
+static bram_file bram_internal, bram_cart;
+static uint32_t bram_frames;
+
+static segacd_context *bram_system(void)
+{
+	if (!current_system) {
+		return NULL;
+	}
+	switch (stype)
+	{
+	case SYSTEM_GENESIS: //a Mode 1 cartridge with the Sega CD attached
+	case SYSTEM_SEGACD:
+	case SYSTEM_32X:
+	case SYSTEM_32XCD:
+		return ((genesis_context *)current_system)->expansion;
+	default:
+		return NULL;
+	}
+}
+
+static uint8_t bram_formatted(const uint8_t *memory, uint32_t size)
+{
+	return size >= 0x40 && !memcmp(memory + size - 0x20, bram_signature, sizeof(bram_signature));
+}
+
+static void bram_write(bram_file *b)
+{
+	//like Genesis Plus GX, an unformatted backup RAM is not worth a file
+	if (!b->path || !b->memory || !bram_formatted(b->memory, b->size) || !memcmp(b->memory, b->saved, b->size)) {
+		return;
+	}
+	FILE *f = fopen(b->path, "wb");
+	if (!f) {
+		fprintf(stderr, "Failed to write Sega CD backup RAM to %s\n", b->path);
+		return;
+	}
+	uint8_t ok = fwrite(b->memory, 1, b->size, f) == b->size;
+	ok = !fclose(f) && ok;
+	if (ok) {
+		memcpy(b->saved, b->memory, b->size);
+	}
+}
+
+static void bram_release(bram_file *b)
+{
+	free(b->path);
+	free(b->saved);
+	memset(b, 0, sizeof(*b));
+}
+
+//Read a backup RAM file, or format the memory when there is none (or it is not
+//formatted), the way the console's BIOS would before a game could use it.
+static void bram_open(bram_file *b, uint8_t *memory, uint32_t size, char *path)
+{
+	bram_release(b);
+	b->memory = memory;
+	b->size = size;
+	b->path = path;
+	b->saved = malloc(size);
+	uint8_t loaded = 0;
+	FILE *f = path ? fopen(path, "rb") : NULL;
+	if (f) {
+		long file_bytes = file_size(f);
+		if (file_bytes == size) {
+			loaded = fread(memory, 1, size, f) == size;
+		} else {
+			//a cartridge file of another size: leave it alone rather than
+			//overwrite it with a cartridge of the size set in the options
+			char message[256];
+			snprintf(message, sizeof(message), "BlastEm: %s is %ld KB, not the %u KB the CD Backup Cart BRAM Size option sets; it is not used",
+				path, file_bytes / 1024, (unsigned)(size / 1024));
+			struct retro_message msg = { message, 600 };
+			retro_environment(RETRO_ENVIRONMENT_SET_MESSAGE, &msg);
+			fprintf(stderr, "%s\n", message);
+			free(b->path);
+			b->path = NULL;
+		}
+		fclose(f);
+	}
+	if (!loaded || !bram_formatted(memory, size)) {
+		segacd_format_bram(memory, size);
+	}
+	//the file is written once the game changes it, not just for having been formatted
+	memcpy(b->saved, memory, size);
+}
+
+static char *bram_path(const char *name)
+{
+	const char *dir = NULL;
+	retro_environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &dir);
+	if (!dir || !dir[0]) {
+		dir = sram_file_dir;
+	}
+	if (!dir || !dir[0]) {
+		return NULL;
+	}
+	return alloc_concat_m(3, (char const *[]){ dir, PATH_SEP, name });
+}
+
+static void bram_setup(void)
+{
+	bram_release(&bram_internal);
+	bram_release(&bram_cart);
+	bram_frames = 0;
+	segacd_context *cd = bram_system();
+	if (!cd) {
+		return;
+	}
+	//each falls back to the shared file when there is no content name to go by
+	const char *mode = core_option_value("blastem_scd_system_bram");
+	uint8_t per_game = mode && !strcmp(mode, "per game") && sram_file_name;
+	mode = core_option_value("blastem_scd_cart_bram");
+	uint8_t cart_per_game = mode && !strcmp(mode, "per game") && sram_file_name;
+	genesis_context *gen = (genesis_context *)current_system;
+	char name[1024];
+	if (per_game) {
+		snprintf(name, sizeof(name), "%s.brm", sram_file_name);
+	} else {
+		//version register: 0x80 overseas, 0x40 50 Hz (see genesis.c)
+		char region = !(gen->version_reg & 0x80) ? 'J' : (gen->version_reg & 0x40) ? 'E' : 'U';
+		snprintf(name, sizeof(name), "scd_%c.brm", region);
+	}
+	bram_open(&bram_internal, cd->bram, BRAM_INTERNAL_SIZE, bram_path(name));
+	if (cd->bram_cart && cd->bram_cart_id < 8) {
+		static const char *sizes[8] = { "64Kbit", "128Kbit", "256Kbit", "512Kbit", "1Mbit", "2Mbit", "4Mbit", "8Mbit" };
+		if (cart_per_game) {
+			snprintf(name, sizeof(name), "%s_%s_cart.brm", sram_file_name, sizes[cd->bram_cart_id]);
+		} else {
+			snprintf(name, sizeof(name), "%s_cart.brm", sizes[cd->bram_cart_id]);
+		}
+		bram_open(&bram_cart, cd->bram_cart, 0x2000 << cd->bram_cart_id, bram_path(name));
+	}
+}
+
+static void bram_close(void)
+{
+	bram_save_if_changed(1);
+	bram_release(&bram_internal);
+	bram_release(&bram_cart);
+}
+
+static void bram_save_if_changed(uint8_t now)
+{
+	if (!now && ++bram_frames < BRAM_CHECK_FRAMES) {
+		return;
+	}
+	bram_frames = 0;
+	bram_write(&bram_internal);
+	bram_write(&bram_cart);
 }
 
 /* Gets region of game. */
@@ -1186,6 +1907,9 @@ RETRO_API void *retro_get_memory_data(unsigned id)
 		}
 		break;
 	case RETRO_MEMORY_SAVE_RAM:
+		if (sram_view) {
+			return sram_view;
+		}
 		if (stype == SYSTEM_GENESIS) {
 			genesis_context *gen = (genesis_context *)current_system;
 			if (gen->save_type != SAVE_NONE)
@@ -1212,6 +1936,9 @@ RETRO_API size_t retro_get_memory_size(unsigned id)
 		}
 		break;
 	case RETRO_MEMORY_SAVE_RAM:
+		if (sram_view) {
+			return sram_view_size;
+		}
 		if (stype == SYSTEM_GENESIS) {
 			genesis_context *gen = (genesis_context *)current_system;
 			if (gen->save_type != SAVE_NONE)
