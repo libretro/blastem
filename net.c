@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include <signal.h>
 #include <errno.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include "net.h"
 
 static uint8_t is_loopback(struct sockaddr_in *addr)
@@ -27,7 +29,7 @@ uint8_t get_host_address(iface_info *out)
 	//TODO: write an implementation for Android
 	return 0;
 #else
-	struct ifaddrs *entries, *current, *localhost;
+	struct ifaddrs *entries, *current, *localhost = NULL;
 	if (getifaddrs(&entries)) {
 		return 0;
 	}
@@ -73,6 +75,32 @@ int socket_blocking(int sock, int should_block)
 		return errno;
 	}
 	return 0;
+}
+
+int socket_connect(int sock, const struct sockaddr *addr, int addr_len)
+{
+	if (!connect(sock, addr, addr_len)) {
+		return 1;
+	}
+	return errno == EINPROGRESS || errno == EINTR ? 0 : -1;
+}
+
+int socket_connect_status(int sock)
+{
+	struct pollfd p;
+	int err = 0;
+	socklen_t len = sizeof(err);
+	p.fd = sock;
+	p.events = POLLOUT;
+	p.revents = 0;
+	if (poll(&p, 1, 0) <= 0) {
+		return 0;
+	}
+	if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len)) {
+		return -1;
+	}
+	errno = err;
+	return err ? -1 : 1;
 }
 
 void socket_close(int sock)

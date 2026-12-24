@@ -12,12 +12,12 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <netinet/in.h>
-#include <netdb.h>
 #endif
 #include <fcntl.h>
 #include <time.h>
 #include "genesis.h"
 #include "net.h"
+#include "net_lookup.h"
 #include "util.h"
 #include "paths.h"
 
@@ -34,7 +34,8 @@ enum {
 	TX_LEN1,
 	TX_LEN2,
 	TX_PAYLOAD,
-	TX_WAIT_ETX
+	TX_WAIT_ETX,
+	TX_HELD /* a whole frame waits for the command before it */
 };
 #define STX 0x7E
 #define ETX 0x7E
@@ -126,6 +127,9 @@ typedef struct {
 	const char *save_dir;  /* the system's, used when there is no storage prefix */
 	uint8_t    *flash;     /* image of the user partition, loaded on first use */
 	FILE       *flash_file;
+	net_lookup *lookup;    /* the host of the TCP_CON or UDP_SET in progress */
+	struct sockaddr_in connect_addr;
+	int        connect_fd;
 	uint32_t   flash_len;  /* bytes the file holds; the image is erased past them */
 	uint32_t   reply_start;
 	uint32_t transmit_bytes;
@@ -140,6 +144,8 @@ typedef struct {
 	uint8_t  transmit_state;
 	uint8_t  module_state;
 	uint8_t  flags;
+	uint8_t  connect_command;
+	uint8_t  connect_channel; /* 0 when neither is in progress */
 	uint8_t  transmit_buffer[4096];
 	uint8_t  receive_buffer[RECEIVE_BUFFER_SIZE];
 	struct sockaddr_in remote_addr[15];	// Needed for UDP sockets
@@ -263,6 +269,10 @@ static void megawifi_free(void *extra)
 {
 	megawifi *mw = extra;
 	close_all_channels(mw);
+	if (mw->connect_channel) {
+		net_lookup_free(mw->lookup);
+		socket_close(mw->connect_fd);
+	}
 	if (mw->flash_file) {
 		fclose(mw->flash_file);
 	}
@@ -773,68 +783,94 @@ static void cmd_wifi_adv_set(megawifi *mw, uint32_t size)
 	reply_status(mw, 1);
 }
 
-static void cmd_tcp_con(megawifi *mw, uint32_t size)
+/* Ends the TCP_CON or UDP_SET in progress and answers it. The socket goes to
+   the channel, or is closed if the command failed. */
+static void finish_connect(megawifi *mw, uint8_t ok)
+{
+	uint8_t channel = mw->connect_channel - 1;
+	uint8_t state = mw->connect_command == CMD_TCP_CON ? SOCKST_TCP_EST : SOCKST_UDP_READY;
+	net_lookup_free(mw->lookup);
+	mw->lookup = NULL;
+	mw->connect_channel = 0;
+	if (ok) {
+		mw->sock_fds[channel] = mw->connect_fd;
+		mw->channel_state[channel] = state;
+		mw->channel_flags |= 1 << (channel + 1);
+		printf("%s ready on ch %d\n", state == SOCKST_TCP_EST ? "TCP connection" : "UDP socket", channel + 1);
+	} else if (mw->connect_fd >= 0) {
+		socket_close(mw->connect_fd);
+	}
+	mw->connect_fd = -1;
+	reply_status(mw, ok);
+}
+
+/* Moves the command in progress along as far as it goes without waiting */
+static void poll_connect(megawifi *mw)
+{
+	struct sockaddr_in *remote = &mw->connect_addr;
+	int status;
+	if (mw->lookup) {
+		status = net_lookup_poll(mw->lookup, remote);
+		if (status == NET_PENDING) {
+			return;
+		}
+		if (status == NET_FAILED) {
+			printf("Host lookup for ch %d failed\n", mw->connect_channel);
+			finish_connect(mw, 0);
+			return;
+		}
+		if (mw->connect_command == CMD_UDP_SET) {
+			mw->remote_addr[mw->connect_channel - 1] = *remote;
+			finish_connect(mw, 1);
+			return;
+		}
+		net_lookup_free(mw->lookup);
+		mw->lookup = NULL;
+		status = socket_connect(mw->connect_fd, (struct sockaddr *)remote, sizeof(*remote));
+	} else {
+		status = socket_connect_status(mw->connect_fd);
+	}
+	if (status == NET_FAILED) {
+		printf("Connection on ch %d failed, error %d\n", mw->connect_channel, socket_last_error());
+	}
+	if (status != NET_PENDING) {
+		finish_connect(mw, status == NET_DONE);
+	}
+}
+
+static void start_connect(megawifi *mw, uint8_t command, struct mw_addr_msg *addr, int sock)
+{
+	memset(&mw->connect_addr, 0, sizeof(mw->connect_addr));
+	mw->connect_addr.sin_port = htons(atoi(addr->dst_port));
+	mw->connect_command = command;
+	mw->connect_channel = addr->channel;
+	mw->connect_fd = sock;
+	mw->lookup = net_lookup_start(addr->host);
+	if (mw->lookup) {
+		poll_connect(mw);
+	} else {
+		finish_connect(mw, 0);
+	}
+}
+
+static void cmd_tcp_con(megawifi *mw)
 {
 	struct mw_addr_msg *addr = (struct mw_addr_msg*)(mw->transmit_buffer + 4);
-	struct addrinfo hints;
-	struct addrinfo *res = NULL;
-	int s;
-	int err;
-
 	uint8_t channel = addr->channel;
-	if (!channel || channel > 15 || mw->sock_fds[channel - 1] >= 0) {
-		start_reply(mw, CMD_ERROR);
-		end_reply(mw);
+	int s;
+	if (!channel || channel > 15 || mw->sock_fds[channel - 1] >= 0 || !atoi(addr->dst_port)) {
+		reply_status(mw, 0);
 		return;
 	}
-	channel--;
-
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_INET;
-#ifndef _WIN32
-	hints.ai_flags = AI_NUMERICSERV;
-#endif
-	hints.ai_socktype = SOCK_STREAM;
-
-	if ((err = getaddrinfo(addr->host, addr->dst_port, &hints, &res)) != 0) {
-		printf("getaddrinfo failed: %s\n", gai_strerror(err));
-		start_reply(mw, CMD_ERROR);
-		end_reply(mw);
-		return;
-	}
-
 	s = socket(AF_INET, SOCK_STREAM, 0);
 	if (s < 0) {
-		err = socket_last_error();
-		goto err;
+		printf("Stream socket creation failed, error %d\n", socket_last_error());
+		reply_status(mw, 0);
+		return;
 	}
-
-	// Should this be handled in a separate thread to avoid blocking emulation?
-	if (connect(s, res->ai_addr, res->ai_addrlen) != 0) {
-		err = socket_last_error();
-		socket_close(s);
-		goto err;
-	}
-
 	socket_blocking(s, 0);
-	mw->sock_fds[channel] = s;
-	mw->channel_state[channel] = SOCKST_TCP_EST;
-	mw->channel_flags |= 1 << (channel + 1);
-	printf("Connection established on ch %d with %s:%s\n", channel + 1,
-			addr->host, addr->dst_port);
-
-	if (res) {
-		freeaddrinfo(res);
-	}
-	start_reply(mw, CMD_OK);
-	end_reply(mw);
-	return;
-
-err:
-	freeaddrinfo(res);
-	printf("Connection to %s:%s failed, error %d\n", addr->host, addr->dst_port, err);
-	start_reply(mw, CMD_ERROR);
-	end_reply(mw);
+	printf("Connecting ch %d to %s:%s\n", channel, addr->host, addr->dst_port);
+	start_connect(mw, CMD_TCP_CON, addr, s);
 }
 
 static void cmd_close(megawifi *mw)
@@ -858,10 +894,7 @@ static void cmd_udp_set(megawifi *mw)
 	struct mw_addr_msg *addr = (struct mw_addr_msg*)(mw->transmit_buffer + 4);
 	unsigned int local_port, remote_port;
 	int s = -1;
-	struct addrinfo *raddr;
-	struct addrinfo hints;
 	struct sockaddr_in local;
-	int err;
 
 	uint8_t channel = addr->channel;
 	if (!channel || channel > 15 || mw->sock_fds[channel - 1] >= 0) {
@@ -880,39 +913,25 @@ static void cmd_udp_set(megawifi *mw)
 	local.sin_family = AF_INET;
 	local.sin_addr.s_addr = htonl(INADDR_ANY);
 	local.sin_port = htons(local_port);
-	if (remote_port && addr->host[0]) {
-		// Communication with remote peer
-		printf("Set UDP ch %d, port %d to addr %s:%d\n", addr->channel,
-				local_port, addr->host, remote_port);
-
-		memset(&hints, 0, sizeof(hints));
-		hints.ai_family = AF_INET;
-#ifndef _WIN32
-		hints.ai_flags = AI_NUMERICSERV;
-#endif
-		hints.ai_socktype = SOCK_DGRAM;
-
-		if ((err = getaddrinfo(addr->host, addr->dst_port, &hints, &raddr)) != 0) {
-			printf("getaddrinfo failed: %s\n", gai_strerror(err));
-			goto err;
-		}
-		mw->remote_addr[channel] = *((struct sockaddr_in*)raddr->ai_addr);
-		freeaddrinfo(raddr);
-	} else if (local_port) {
-		// Server in reuse mode
-		printf("Set UDP ch %d, src port %d\n", addr->channel, local_port);
-		mw->remote_addr[channel] = local;
-	} else {
+	if (!local_port && !(remote_port && addr->host[0])) {
 		printf("Invalid UDP socket data\n");
 		goto err;
 	}
-
 	if (bind(s, (struct sockaddr*)&local, sizeof(struct sockaddr_in)) < 0) {
 		printf("bind to port %d failed\n", local_port);
 		goto err;
 	}
-
 	socket_blocking(s, 0);
+	if (remote_port && addr->host[0]) {
+		// Communication with remote peer
+		printf("Set UDP ch %d, port %d to addr %s:%d\n", addr->channel,
+				local_port, addr->host, remote_port);
+		start_connect(mw, CMD_UDP_SET, addr, s);
+		return;
+	}
+	// Server in reuse mode
+	printf("Set UDP ch %d, src port %d\n", addr->channel, local_port);
+	mw->remote_addr[channel] = local;
 	mw->sock_fds[channel] = s;
 	mw->channel_state[channel] = SOCKST_UDP_READY;
 	mw->channel_flags |= 1 << (channel + 1);
@@ -1087,7 +1106,7 @@ static void process_command(megawifi *mw)
 		reply_status(mw, 1);
 		break;
 	case CMD_TCP_CON:
-		cmd_tcp_con(mw, size);
+		cmd_tcp_con(mw);
 		break;
 	case CMD_TCP_BIND:{
 		if (size < 7){
@@ -1306,6 +1325,20 @@ static void process_packet(megawifi *mw)
 	mw->transmit_bytes = mw->expected_bytes = 0;
 }
 
+/* The module runs one command at a time. A frame that arrives in the meantime
+   is held in the transmit buffer and processed once the reply is out. */
+static void poll_module(megawifi *mw)
+{
+	if (mw->connect_channel) {
+		poll_connect(mw);
+	}
+	if (mw->transmit_state == TX_HELD && !mw->connect_channel) {
+		mw->transmit_state = TX_IDLE;
+		process_packet(mw);
+	}
+	poll_all_sockets(mw);
+}
+
 void *megawifi_write_b(uint32_t address, void *context, uint8_t value)
 {
 	if (!(address & 1)) {
@@ -1340,9 +1373,16 @@ void *megawifi_write_b(uint32_t address, void *context, uint8_t value)
 			break;
 		case TX_WAIT_ETX:
 			if (value == ETX) {
-				mw->transmit_state = TX_IDLE;
-				process_packet(mw);
+				if (mw->connect_channel) {
+					mw->transmit_state = TX_HELD;
+				} else {
+					mw->transmit_state = TX_IDLE;
+					process_packet(mw);
+				}
 			}
+			break;
+		case TX_HELD:
+			printf("MegaWiFi UART write of %X lost, the transmitter is not ready\n", value);
 			break;
 		}
 		break;
@@ -1371,7 +1411,7 @@ uint8_t megawifi_read_b(uint32_t address, void *context)
 	switch (address)
 	{
 	case 0:
-		poll_all_sockets(mw);
+		poll_module(mw);
 		if (mw->receive_read < mw->receive_bytes) {
 			uint8_t ret = mw->receive_buffer[mw->receive_read++];
 			if (mw->receive_read == mw->receive_bytes) {
@@ -1381,9 +1421,9 @@ uint8_t megawifi_read_b(uint32_t address, void *context)
 		}
 		return 0xFF;
 	case 5:
-		poll_all_sockets(mw);
-		//line status
-		return 0x60 | (mw->receive_read < mw->receive_bytes);
+		poll_module(mw);
+		//line status; the transmitter is not ready while a frame is held
+		return (mw->transmit_state == TX_HELD ? 0 : 0x60) | (mw->receive_read < mw->receive_bytes);
 	case 7:
 		return mw->scratchpad;
 	default:

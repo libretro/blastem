@@ -41,6 +41,38 @@ int socket_blocking(int sock, int should_block)
 	return 0;
 }
 
+int socket_connect(int sock, const struct sockaddr *addr, int addr_len)
+{
+	if (!connect(sock, addr, addr_len)) {
+		return 1;
+	}
+	return WSAGetLastError() == WSAEWOULDBLOCK ? 0 : -1;
+}
+
+int socket_connect_status(int sock)
+{
+	/* a failed connection is reported as an exception, not as writable */
+	struct timeval now;
+	fd_set connected, failed;
+	int err = 0;
+	int len = sizeof(err);
+	now.tv_sec = 0;
+	now.tv_usec = 0;
+	FD_ZERO(&connected);
+	FD_ZERO(&failed);
+	FD_SET((SOCKET)sock, &connected);
+	FD_SET((SOCKET)sock, &failed);
+	if (select(0, NULL, &connected, &failed, &now) <= 0) {
+		return 0;
+	}
+	if (FD_ISSET((SOCKET)sock, &connected)) {
+		return 1;
+	}
+	getsockopt(sock, SOL_SOCKET, SO_ERROR, (char *)&err, &len);
+	WSASetLastError(err);
+	return -1;
+}
+
 void socket_close(int sock)
 {
 	closesocket(sock);

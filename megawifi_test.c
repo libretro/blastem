@@ -20,12 +20,13 @@
 #define FRAME_FLAG  0x7E
 #define REPLY_ERROR 255
 #define NO_REPLY    -1
+#define MAX_POLLS   100000000
 #define FLASH_BYTES 0x200000
 
 enum {
 	VERSION = 1, ECHO = 2, AP_SCAN = 3, AP_CFG = 4, AP_CFG_GET = 5, IP_CURRENT = 6, IP_CFG = 8,
 	IP_CFG_GET = 9, DEF_AP_CFG = 10, DEF_AP_CFG_GET = 11, AP_JOIN = 12, AP_LEAVE = 13,
-	TCP_CON = 14, TCP_BIND = 15, CLOSE = 17, SOCK_STAT = 20, PING = 21, SNTP_CFG = 22, SNTP_CFG_GET = 23,
+	TCP_CON = 14, TCP_BIND = 15, CLOSE = 17, UDP_SET = 18, SOCK_STAT = 20, PING = 21, SNTP_CFG = 22, SNTP_CFG_GET = 23,
 	FLASH_WRITE = 26, FLASH_READ = 27, FLASH_ERASE = 28, FLASH_ID = 29, SYS_STAT = 30,
 	HRNG_GET = 32, GAMERTAG_SET = 34, GAMERTAG_GET = 35, FACTORY_RESET = 37, HTTP_URL_SET = 39,
 	HTTP_CLEANUP = 47, SERVER_URL_GET = 49, SERVER_URL_SET = 50, NV_CFG_SAVE = 53,
@@ -155,6 +156,16 @@ static int get_reply(void)
 static int command(uint16_t cmd, const void *data, uint32_t len)
 {
 	send_command(cmd, data, len);
+	return get_reply();
+}
+
+/* for a command the module takes its time over */
+static int wait_reply(void)
+{
+	long i;
+	for (i = 0; i < MAX_POLLS && !ready(); i++)
+	{
+	}
 	return get_reply();
 }
 
@@ -459,7 +470,8 @@ static void test_tcp(void)
 	sprintf((char *)con_msg, "%u", port);
 	con_msg[12] = 2;
 	strcpy((char *)con_msg + 13, "127.0.0.1");
-	CHECK(command(TCP_CON, con_msg, sizeof(con_msg)) == 0);
+	send_command(TCP_CON, con_msg, sizeof(con_msg));
+	CHECK(wait_reply() == 0);
 	CHECK(wait_state(1, 2));
 	CHECK(wait_state(2, 2));
 	send_frame(2, (const uint8_t *)"hello", 5);
@@ -471,7 +483,8 @@ static void test_tcp(void)
 	CHECK(wait_state(1, 0));
 	CHECK(command1(CLOSE, 1) == REPLY_ERROR);
 	/* and nobody listens any more */
-	CHECK(command(TCP_CON, con_msg, sizeof(con_msg)) == REPLY_ERROR);
+	send_command(TCP_CON, con_msg, sizeof(con_msg));
+	CHECK(wait_reply() == REPLY_ERROR);
 #ifdef _WIN32
 	{
 		static const uint8_t address[8] = {127, 0, 0, 1, 255, 255, 255, 0};
@@ -479,6 +492,63 @@ static void test_tcp(void)
 	}
 #endif
 	module_stop();
+}
+
+/* host names are looked up while the 68000 keeps running */
+static void test_lookup(void)
+{
+	uint8_t msg[32];
+	uint8_t data[9];
+	unsigned port;
+	int bound = 0;
+	int i;
+	module_start();
+	CHECK(command1(AP_JOIN, 0) == 0);
+	for (port = 41970; port < 42070 && !bound; port++)
+	{
+		memset(msg, 0, sizeof(msg));
+		sprintf((char *)msg + 6, "%u", port);
+		msg[12] = 1;
+		bound = command(UDP_SET, msg, 14) == 0;
+	}
+	port--;
+	CHECK(bound);
+	memset(msg, 0, sizeof(msg));
+	sprintf((char *)msg, "%u", port);
+	msg[12] = 2;
+	strcpy((char *)msg + 13, "localhost");
+	/* a second command waits for the first: both answers come, in order */
+	send_command(UDP_SET, msg, 23);
+	send_command(DEF_AP_CFG_GET, NULL, 0);
+	CHECK(wait_reply() == 0 && reply_len == 0);
+	CHECK(wait_reply() == 0 && reply_len == 1);
+	CHECK(megawifi_read_b(UART_STATUS, m68k) == 0x60);
+	CHECK(command1(SOCK_STAT, 2) == 0 && reply[0] == 3);
+	send_frame(2, (const uint8_t *)"abc", 3);
+	for (i = 0; i < MAX_POLLS / 100 && !ready(); i++)
+	{
+	}
+	CHECK(get() == FRAME_FLAG && get() == 1 << 4 && get() == 9);
+	for (i = 0; i < 9; i++)
+	{
+		data[i] = get();
+	}
+	CHECK(data[0] == 127 && !memcmp(data + 6, "abc", 3) && get() == FRAME_FLAG);
+	/* nobody listens on that port for TCP */
+	msg[12] = 3;
+	send_command(TCP_CON, msg, 23);
+	CHECK(wait_reply() == REPLY_ERROR);
+	CHECK(command1(SOCK_STAT, 3) == 0 && reply[0] == 0);
+	module_stop();
+
+	/* the game is unloaded with a command in progress */
+	for (i = 0; i < 20; i++)
+	{
+		module_start();
+		send_command(i & 1 ? TCP_CON : UDP_SET, msg, 23);
+		send_command(VERSION, NULL, 0);
+		module_stop();
+	}
 }
 
 static void test_malformed(void)
@@ -561,6 +631,7 @@ int main(int argc, char **argv)
 	test_flash();
 	test_state();
 	test_tcp();
+	test_lookup();
 	test_malformed();
 	remove(cfg_name);
 	remove(flash_name);

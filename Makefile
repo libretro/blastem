@@ -30,7 +30,7 @@ MEM:=mem_win.o
 TERMINAL:=terminal_win.o
 FONT:=nuklear_ui/font_win.o
 CHOOSER:=nuklear_ui/filechooser_win.o
-NET:=net_win.o
+NET:=net_win.o net_lookup.o
 EXE:=.exe
 SO:=dll
 CPU:=i686
@@ -58,7 +58,7 @@ else
 
 MEM:=mem.o
 TERMINAL:=terminal.o
-NET:=net.o
+NET:=net.o net_lookup.o
 EXE:=
 
 HAS_PROC:=$(shell if [ -d /proc ]; then /bin/echo -e -DHAS_PROC; fi)
@@ -171,6 +171,10 @@ CFLAGS+= -I$(SDL_INCLUDE_PATH)
 else #PORTABLE
 ifneq (,$(filter libblastem.$(SO) libblastem.a megawifi_test$(EXE),$(MAKECMDGOALS)))
 LDFLAGS:=-lm
+#net_lookup.c starts a thread; Haiku has them in its base library
+ifneq ($(OS),Haiku)
+LDFLAGS+= -pthread
+endif
 else
 CFLAGS:=$(shell pkg-config --cflags-only-I $(LIBS)) $(CFLAGS)
 LDFLAGS:=-lm $(shell pkg-config --libs $(LIBS))
@@ -515,6 +519,9 @@ $(OBJDIR)/chdimage.o : CFLAGS += $(CHD_CFLAGS)
 $(LIBOBJDIR)/libchdr/%.o : LIBCFLAGS += $(CHD_CFLAGS)
 $(LIBOBJDIR)/lzma/%.o : LIBCFLAGS += $(CHD_CFLAGS)
 $(LIBOBJDIR)/chdimage.o : LIBCFLAGS += $(CHD_CFLAGS)
+
+$(OBJDIR)/net_lookup.o : CFLAGS += -Ilibretro-common/include
+$(LIBOBJDIR)/net_lookup.o : LIBCFLAGS += -Ilibretro-common/include
 
 $(OBJDIR)/%.o : %.m | $(ORDERONLY)
 	$(CC) $(CFLAGS) -c -MMD -o $@ $<
