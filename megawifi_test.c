@@ -23,9 +23,9 @@
 #define FLASH_BYTES 0x200000
 
 enum {
-	VERSION = 1, ECHO = 2, AP_SCAN = 3, AP_CFG = 4, AP_CFG_GET = 5, IP_CFG = 8,
+	VERSION = 1, ECHO = 2, AP_SCAN = 3, AP_CFG = 4, AP_CFG_GET = 5, IP_CURRENT = 6, IP_CFG = 8,
 	IP_CFG_GET = 9, DEF_AP_CFG = 10, DEF_AP_CFG_GET = 11, AP_JOIN = 12, AP_LEAVE = 13,
-	TCP_BIND = 15, CLOSE = 17, SOCK_STAT = 20, PING = 21, SNTP_CFG = 22, SNTP_CFG_GET = 23,
+	TCP_CON = 14, TCP_BIND = 15, CLOSE = 17, SOCK_STAT = 20, PING = 21, SNTP_CFG = 22, SNTP_CFG_GET = 23,
 	FLASH_WRITE = 26, FLASH_READ = 27, FLASH_ERASE = 28, FLASH_ID = 29, SYS_STAT = 30,
 	HRNG_GET = 32, GAMERTAG_SET = 34, GAMERTAG_GET = 35, FACTORY_RESET = 37, HTTP_URL_SET = 39,
 	HTTP_CLEANUP = 47, SERVER_URL_GET = 49, SERVER_URL_SET = 50, NV_CFG_SAVE = 53,
@@ -398,6 +398,89 @@ static void test_state(void)
 	module_stop();
 }
 
+/* polls until the channel is in the given state, for a bounded number of tries */
+static int wait_state(uint8_t channel, uint8_t state)
+{
+	long i;
+	for (i = 0; i < 1000000; i++)
+	{
+		if (command1(SOCK_STAT, channel) != 0) {
+			return 0;
+		}
+		if (reply[0] == state) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static int channel_receives(uint8_t channel, const char *data, int len)
+{
+	long i;
+	int n;
+	for (i = 0; i < 1000000 && !ready(); i++)
+	{
+	}
+	if (!ready() || get() != FRAME_FLAG || get() != channel << 4 || get() != len) {
+		return 0;
+	}
+	for (n = 0; n < len; n++)
+	{
+		if (get() != (uint8_t)data[n]) {
+			return 0;
+		}
+	}
+	return get() == FRAME_FLAG;
+}
+
+/* two channels of the module talk to each other over the loopback interface */
+static void test_tcp(void)
+{
+	uint8_t bind_msg[7];
+	uint8_t con_msg[23];
+	unsigned port;
+	int bound = 0;
+	module_start();
+	CHECK(command1(AP_JOIN, 0) == 0);
+	memset(bind_msg, 0, sizeof(bind_msg));
+	bind_msg[6] = 1;
+	for (port = 41870; port < 41970 && !bound; port++)
+	{
+		bind_msg[4] = port >> 8;
+		bind_msg[5] = port;
+		bound = command(TCP_BIND, bind_msg, sizeof(bind_msg)) == 0;
+	}
+	port--;
+	CHECK(bound);
+	/* polling with nobody connecting leaves the channel listening */
+	CHECK(command1(SOCK_STAT, 1) == 0 && reply[0] == 1);
+	CHECK(command1(SOCK_STAT, 1) == 0 && reply[0] == 1);
+	memset(con_msg, 0, sizeof(con_msg));
+	sprintf((char *)con_msg, "%u", port);
+	con_msg[12] = 2;
+	strcpy((char *)con_msg + 13, "127.0.0.1");
+	CHECK(command(TCP_CON, con_msg, sizeof(con_msg)) == 0);
+	CHECK(wait_state(1, 2));
+	CHECK(wait_state(2, 2));
+	send_frame(2, (const uint8_t *)"hello", 5);
+	CHECK(channel_receives(1, "hello", 5));
+	send_frame(1, (const uint8_t *)"back", 4);
+	CHECK(channel_receives(2, "back", 4));
+	/* the other end closing frees the channel */
+	CHECK(command1(CLOSE, 2) == 0);
+	CHECK(wait_state(1, 0));
+	CHECK(command1(CLOSE, 1) == REPLY_ERROR);
+	/* and nobody listens any more */
+	CHECK(command(TCP_CON, con_msg, sizeof(con_msg)) == REPLY_ERROR);
+#ifdef _WIN32
+	{
+		static const uint8_t address[8] = {127, 0, 0, 1, 255, 255, 255, 0};
+		CHECK(command(IP_CURRENT, NULL, 0) == 0 && reply_len == 24 && !memcmp(reply + 4, address, 8));
+	}
+#endif
+	module_stop();
+}
+
 static void test_malformed(void)
 {
 	static uint8_t filler[4095];
@@ -477,6 +560,7 @@ int main(int argc, char **argv)
 	test_config_damaged();
 	test_flash();
 	test_state();
+	test_tcp();
 	test_malformed();
 	remove(cfg_name);
 	remove(flash_name);

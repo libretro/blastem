@@ -10,9 +10,9 @@ uint8_t get_host_address(iface_info *out)
 	out->ip[2] = 0;
 	out->ip[3] = 1;
 	out->net_mask[0] = 255;
-	out->net_mask[0] = 255;
-	out->net_mask[0] = 255;
-	out->net_mask[0] = 0;
+	out->net_mask[1] = 255;
+	out->net_mask[2] = 255;
+	out->net_mask[3] = 0;
 	return 1;
 }
 

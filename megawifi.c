@@ -14,7 +14,6 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #endif
-#include <errno.h>
 #include <fcntl.h>
 #include <time.h>
 #include "genesis.h"
@@ -413,7 +412,7 @@ static void poll_socket(megawifi *mw, uint8_t channel)
 			mw->sock_fds[channel] = res;
 			mw->channel_state[channel] = SOCKST_TCP_EST;
 			mw->channel_flags |= 1 << (channel + 1);
-		} else if (errno != EAGAIN && errno != EWOULDBLOCK) {
+		} else if (!socket_error_is_wouldblock()) {
 			close_channel(mw, channel);
 			mw->channel_flags |= 1 << (channel + 1);
 		}
@@ -806,14 +805,14 @@ static void cmd_tcp_con(megawifi *mw, uint32_t size)
 
 	s = socket(AF_INET, SOCK_STREAM, 0);
 	if (s < 0) {
+		err = socket_last_error();
 		goto err;
 	}
 
 	// Should this be handled in a separate thread to avoid blocking emulation?
 	if (connect(s, res->ai_addr, res->ai_addrlen) != 0) {
-		err = errno;
+		err = socket_last_error();
 		socket_close(s);
-		errno = err;
 		goto err;
 	}
 
@@ -833,7 +832,7 @@ static void cmd_tcp_con(megawifi *mw, uint32_t size)
 
 err:
 	freeaddrinfo(res);
-	printf("Connection to %s:%s failed, %s\n", addr->host, addr->dst_port, strerror(errno));
+	printf("Connection to %s:%s failed, error %d\n", addr->host, addr->dst_port, err);
 	start_reply(mw, CMD_ERROR);
 	end_reply(mw);
 }
