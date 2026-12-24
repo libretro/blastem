@@ -40,6 +40,10 @@ enum {
 #define STX 0x7E
 #define ETX 0x7E
 #define MAX_RECV_SIZE 1460
+/* most data one reply holds: the largest frame less the command header */
+#define MAX_REPLY_DATA (MAX_RECV_SIZE - 4)
+/* room such a reply takes up, with its framing */
+#define MAX_REPLY_FRAME (MAX_RECV_SIZE + 4)
 
 #define E(N) N
 enum {
@@ -80,8 +84,6 @@ struct mw_addr_msg {
 	char host[];
 };
 
-#define FLAG_ONLINE 
-
 #define NUM_AP_CFGS    3
 #define NUM_GAMERTAGS  3
 #define SSID_MAXLEN    32
@@ -97,6 +99,8 @@ struct mw_addr_msg {
 #define PHY_11B        1
 #define PHY_11BG       3
 #define PHY_11BGN      7
+#define FLAG_ONLINE    0x80
+#define MAX_NTP_TOKENS 4 //timezone and three servers
 
 //The module's non-volatile configuration. The firmware keeps it in RAM and
 //only writes it to flash on NV_CFG_SAVE and FACTORY_RESET, so this does too.
@@ -115,7 +119,16 @@ typedef struct {
 
 #define CONFIG_MAGIC "BEMWCFG1"
 
+#define RECEIVE_BUFFER_SIZE 4096
+/* socket data leaves room for its own framing and for the reply to a command */
+#define MAX_QUEUED_DATA (RECEIVE_BUFFER_SIZE - 4 - MAX_REPLY_FRAME)
+
 typedef struct {
+	const char *save_dir;  /* the system's, used when there is no storage prefix */
+	uint8_t    *flash;     /* image of the user partition, loaded on first use */
+	FILE       *flash_file;
+	uint32_t   flash_len;  /* bytes the file holds; the image is erased past them */
+	uint32_t   reply_start;
 	uint32_t transmit_bytes;
 	uint32_t expected_bytes;
 	uint32_t receive_bytes;
@@ -129,26 +142,33 @@ typedef struct {
 	uint8_t  module_state;
 	uint8_t  flags;
 	uint8_t  transmit_buffer[4096];
-	uint8_t  receive_buffer[4096];
+	uint8_t  receive_buffer[RECEIVE_BUFFER_SIZE];
 	struct sockaddr_in remote_addr[15];	// Needed for UDP sockets
-	char     *storage_base; //module config and flash files are this plus an extension
 	mw_config config;
 } megawifi;
 
 static char *storage_prefix;
 
-void megawifi_set_storage_prefix(const char *prefix)
+void megawifi_set_storage_prefix(char *prefix)
 {
 	free(storage_prefix);
-	storage_prefix = prefix ? strdup(prefix) : NULL;
+	storage_prefix = prefix;
 }
 
 static char *storage_path(megawifi *mw, const char *ext)
 {
-	if (!mw->storage_base) {
+	char const *parts[4];
+	if (storage_prefix) {
+		return alloc_concat(storage_prefix, ext);
+	}
+	if (!mw->save_dir) {
 		return NULL;
 	}
-	return alloc_concat(mw->storage_base, ext);
+	parts[0] = mw->save_dir;
+	parts[1] = PATH_SEP;
+	parts[2] = "megawifi";
+	parts[3] = ext;
+	return alloc_concat_m(4, parts);
 }
 
 static void default_config(mw_config *cfg)
@@ -186,24 +206,22 @@ static void default_config(mw_config *cfg)
 
 static void load_config(megawifi *mw)
 {
-	default_config(&mw->config);
-	char *path = storage_path(mw, ".mwcfg");
-	if (!path) {
-		return;
-	}
-	FILE *f = fopen(path, "rb");
-	free(path);
-	if (!f) {
-		return;
-	}
 	char magic[sizeof(CONFIG_MAGIC) - 1];
-	mw_config cfg;
-	if (fread(magic, 1, sizeof(magic), f) == sizeof(magic) && !memcmp(magic, CONFIG_MAGIC, sizeof(magic))
-		&& fread(&cfg, 1, sizeof(cfg), f) == sizeof(cfg)
-	) {
-		mw->config = cfg;
+	uint8_t loaded = 0;
+	char *path = storage_path(mw, ".mwcfg");
+	FILE *f = path ? fopen(path, "rb") : NULL;
+	free(path);
+	if (f) {
+		loaded = fread(magic, 1, sizeof(magic), f) == sizeof(magic)
+			&& !memcmp(magic, CONFIG_MAGIC, sizeof(magic))
+			&& fread(&mw->config, 1, sizeof(mw->config), f) == sizeof(mw->config);
+		fclose(f);
 	}
-	fclose(f);
+	if (loaded) {
+		mw->config.server_url[SERVER_URL_MAXLEN - 1] = 0;
+	} else {
+		default_config(&mw->config);
+	}
 }
 
 static uint8_t save_config(megawifi *mw)
@@ -224,6 +242,35 @@ static uint8_t save_config(megawifi *mw)
 	return fclose(f) == 0 && ok;
 }
 
+static void close_channel(megawifi *mw, uint8_t channel)
+{
+	socket_close(mw->sock_fds[channel]);
+	mw->sock_fds[channel] = -1;
+	mw->channel_state[channel] = SOCKST_NONE;
+}
+
+static void close_all_channels(megawifi *mw)
+{
+	uint8_t i;
+	for (i = 0; i < 15; i++)
+	{
+		if (mw->sock_fds[i] >= 0) {
+			close_channel(mw, i);
+		}
+	}
+}
+
+static void megawifi_free(void *extra)
+{
+	megawifi *mw = extra;
+	close_all_channels(mw);
+	if (mw->flash_file) {
+		fclose(mw->flash_file);
+	}
+	free(mw->flash);
+	free(mw);
+}
+
 static megawifi *get_megawifi(void *context)
 {
 	m68k_context *m68k = context;
@@ -231,17 +278,14 @@ static megawifi *get_megawifi(void *context)
 	if (!gen->extra) {
 		socket_init();
 		gen->extra = calloc(1, sizeof(megawifi));
+		gen->extra_free = megawifi_free;
 		megawifi *mw = gen->extra;
 		mw->module_state = STATE_IDLE;
-		mw->flags = 0xE0; // cfg_ok, dt_ok, online
+		mw->flags = FLAG_ONLINE | 0x60; // cfg_ok, dt_ok
 		for (int i = 0; i < 15; i++) {
 			mw->sock_fds[i] = -1;
 		}
-		if (storage_prefix) {
-			mw->storage_base = strdup(storage_prefix);
-		} else if (gen->header.save_dir) {
-			mw->storage_base = path_append(gen->header.save_dir, "megawifi");
-		}
+		mw->save_dir = gen->header.save_dir;
 		load_config(mw);
 	}
 	return gen->extra;
@@ -320,8 +364,7 @@ static void udp_recv(megawifi *mw, uint8_t idx)
 		mw_putc(mw, ETX);
 		//should this set the channel flag?
 	} else if (recvd < 0 && !socket_error_is_wouldblock()) {
-		socket_close(mw->sock_fds[idx]);
-		mw->channel_state[idx] = SOCKST_NONE;
+		close_channel(mw, idx);
 		mw->channel_flags |= 1 << (idx + 1);
 	}
 }
@@ -336,6 +379,8 @@ static void udp_send(megawifi *mw, uint8_t idx)
 	if (mw->remote_addr[idx].sin_addr.s_addr != htonl(INADDR_ANY)) {
 		sent = sendto(s, data, mw->transmit_bytes, 0, (struct sockaddr*)&mw->remote_addr[idx],
 				sizeof(struct sockaddr_in));
+	} else if (mw->transmit_bytes < 6) {
+		return;
 	} else {
 		// Reuse mode, extract address from leading bytes
 		// NOTE: mw->remote_addr[idx].sin_addr.s_addr == INADDR_ANY
@@ -347,9 +392,7 @@ static void udp_send(megawifi *mw, uint8_t idx)
 				sizeof(struct sockaddr_in)) + 6;
 	}
 	if (sent < 0 && !socket_error_is_wouldblock()) {
-		socket_close(s);
-		mw->sock_fds[idx] = -1;
-		mw->channel_state[idx] = SOCKST_NONE;
+		close_channel(mw, idx);
 		mw->channel_flags |= 1 << (idx + 1);
 	} else if (sent < mw->transmit_bytes) {
 		//TODO: save this data somewhere so it can be sent in poll_socket
@@ -371,12 +414,11 @@ static void poll_socket(megawifi *mw, uint8_t channel)
 			mw->channel_state[channel] = SOCKST_TCP_EST;
 			mw->channel_flags |= 1 << (channel + 1);
 		} else if (errno != EAGAIN && errno != EWOULDBLOCK) {
-			socket_close(mw->sock_fds[channel]);
-			mw->channel_state[channel] = SOCKST_NONE;
+			close_channel(mw, channel);
 			mw->channel_flags |= 1 << (channel + 1);
 		}
-	} else if (mw->channel_state[channel] == SOCKST_TCP_EST && mw->receive_bytes < (sizeof(mw->receive_buffer) - 4)) {
-		size_t max = sizeof(mw->receive_buffer) - 4 - mw->receive_bytes;
+	} else if (mw->channel_state[channel] == SOCKST_TCP_EST && mw->receive_bytes < MAX_QUEUED_DATA) {
+		size_t max = MAX_QUEUED_DATA - mw->receive_bytes;
 		if (max > MAX_RECV_SIZE) {
 			max = MAX_RECV_SIZE;
 		}
@@ -388,9 +430,8 @@ static void poll_socket(megawifi *mw, uint8_t channel)
 			mw->receive_bytes += bytes;
 			mw_putc(mw, ETX);
 			//should this set the channel flag?
-		} else if (bytes < 0 && !socket_error_is_wouldblock()) {
-			socket_close(mw->sock_fds[channel]);
-			mw->channel_state[channel] = SOCKST_NONE;
+		} else if (!bytes || !socket_error_is_wouldblock()) {
+			close_channel(mw, channel);
 			mw->channel_flags |= 1 << (channel + 1);
 		}
 	} else if (mw->channel_state[channel] == SOCKST_UDP_READY && !mw->receive_bytes) {
@@ -407,28 +448,40 @@ static void poll_all_sockets(megawifi *mw)
 }
 
 
+/* Moves unread data to the start of the buffer when the end of it is too close
+   for a reply. Fails if the game has left too much unread. */
+static uint8_t reserve_reply(megawifi *mw)
+{
+	if (sizeof(mw->receive_buffer) - mw->receive_bytes < MAX_REPLY_FRAME) {
+		mw->receive_bytes -= mw->receive_read;
+		memmove(mw->receive_buffer, mw->receive_buffer + mw->receive_read, mw->receive_bytes);
+		mw->receive_read = 0;
+	}
+	return sizeof(mw->receive_buffer) - mw->receive_bytes >= MAX_REPLY_FRAME;
+}
+
 static void start_reply(megawifi *mw, uint8_t cmd)
 {
-	mw_putc(mw, STX);
-	//reserve space for length
-	mw->receive_bytes += 2;
-	//cmd
-	mw_putc(mw, 0);
-	mw_putc(mw, cmd);
-	//reserve space for length
-	mw->receive_bytes += 2;
+	/* STX, frame length, command, data length; end_reply fills in the lengths */
+	uint8_t *reply = mw->receive_buffer + mw->receive_bytes;
+	mw->reply_start = mw->receive_bytes;
+	mw->receive_bytes += 7;
+	reply[0] = STX;
+	reply[3] = 0;
+	reply[4] = cmd;
 }
 
 static void end_reply(megawifi *mw)
 {
-	uint32_t len = mw->receive_bytes - 3;
+	uint8_t *reply = mw->receive_buffer + mw->reply_start;
+	uint32_t len = mw->receive_bytes - mw->reply_start - 3;
 	//LSD packet length
-	mw->receive_buffer[1] = len >> 8;
-	mw->receive_buffer[2] = len;
+	reply[1] = len >> 8;
+	reply[2] = len;
 	//command length
 	len -= 4;
-	mw->receive_buffer[5] = len >> 8;
-	mw->receive_buffer[6] = len;
+	reply[5] = len >> 8;
+	reply[6] = len;
 	mw_putc(mw, ETX);
 }
 
@@ -533,7 +586,7 @@ static void cmd_sntp_cfg(megawifi *mw, uint32_t size)
 		tokens++;
 		pos = end - data + 1;
 	}
-	if (tokens < 2 || pos >= size || data[pos] || pos + 1 != size || size > NTP_POOL_MAXLEN) {
+	if (tokens < 2 || tokens > MAX_NTP_TOKENS || pos >= size || data[pos] || pos + 1 != size || size > NTP_POOL_MAXLEN) {
 		reply_status(mw, 0);
 		return;
 	}
@@ -554,102 +607,132 @@ static void cmd_sntp_cfg_get(megawifi *mw)
 	end_reply(mw);
 }
 
-//The user partition of the module's flash lives in a file of its own, created
-//erased on first use. Programming can only clear bits, like on the real chip.
-static FILE *open_flash(megawifi *mw)
+/* The user partition of the module's flash is an image in memory, backed by a
+   file that is only as long as the last byte programmed: whatever lies past its
+   end is erased. */
+static uint8_t flash_load(megawifi *mw)
 {
-	char *path = storage_path(mw, ".mwflash");
-	if (!path) {
-		return NULL;
+	char *path;
+	if (mw->flash) {
+		return 1;
 	}
-	FILE *f = fopen(path, "r+b");
-	if (!f) {
-		f = fopen(path, "w+b");
-		if (f) {
-			uint8_t erased[FLASH_SECT_LEN];
-			memset(erased, 0xFF, sizeof(erased));
-			for (uint32_t i = 0; i < FLASH_SIZE / FLASH_SECT_LEN; i++)
-			{
-				if (fwrite(erased, 1, sizeof(erased), f) != sizeof(erased)) {
-					fclose(f);
-					f = NULL;
-					break;
-				}
-			}
-		}
-		if (!f) {
-			warning("Failed to create MegaWiFi flash file %s\n", path);
-		}
+	mw->flash = malloc(FLASH_SIZE);
+	if (!mw->flash) {
+		return 0;
+	}
+	path = storage_path(mw, ".mwflash");
+	mw->flash_file = path ? fopen(path, "r+b") : NULL;
+	free(path);
+	if (mw->flash_file) {
+		mw->flash_len = fread(mw->flash, 1, FLASH_SIZE, mw->flash_file);
+	}
+	memset(mw->flash + mw->flash_len, 0xFF, FLASH_SIZE - mw->flash_len);
+	return 1;
+}
+
+static uint8_t flash_range(megawifi *mw, uint32_t addr, uint32_t len)
+{
+	return addr < FLASH_SIZE && len <= FLASH_SIZE - addr && flash_load(mw);
+}
+
+static uint8_t flash_create(megawifi *mw)
+{
+	char *path;
+	if (mw->flash_file) {
+		return 1;
+	}
+	path = storage_path(mw, ".mwflash");
+	if (!path) {
+		return 0;
+	}
+	mw->flash_file = fopen(path, "w+b");
+	if (!mw->flash_file) {
+		warning("Failed to create MegaWiFi flash file %s\n", path);
 	}
 	free(path);
-	return f;
+	return mw->flash_file != NULL;
 }
 
-static uint8_t flash_read(megawifi *mw, uint32_t addr, uint32_t len, uint8_t *dst)
+/* Writes a changed part of the image to the file, along with any erased bytes
+   between it and the end of the file. */
+static uint8_t flash_store(megawifi *mw, uint32_t addr, uint32_t len)
 {
-	if (addr >= FLASH_SIZE || len > FLASH_SIZE - addr) {
+	uint32_t end = addr + len;
+	uint32_t start = addr < mw->flash_len ? addr : mw->flash_len;
+	if (fseek(mw->flash_file, start, SEEK_SET)
+		|| fwrite(mw->flash + start, 1, end - start, mw->flash_file) != end - start
+		|| fflush(mw->flash_file)
+	) {
+		warning("Failed to write MegaWiFi flash file\n");
 		return 0;
 	}
-	FILE *f = open_flash(mw);
-	if (!f) {
-		return 0;
+	if (end > mw->flash_len) {
+		mw->flash_len = end;
 	}
-	uint8_t ok = !fseek(f, addr, SEEK_SET) && fread(dst, 1, len, f) == len;
-	fclose(f);
-	return ok;
+	return 1;
 }
 
-static uint8_t flash_write(megawifi *mw, uint32_t addr, uint32_t len, const uint8_t *src, uint8_t erase)
+/* programming can only clear bits, like on the real chip */
+static uint8_t flash_write(megawifi *mw, uint32_t addr, uint32_t len, const uint8_t *src)
 {
-	if (addr >= FLASH_SIZE || len > FLASH_SIZE - addr) {
+	uint8_t *dst;
+	uint32_t i;
+	if (!flash_range(mw, addr, len)) {
 		return 0;
 	}
-	FILE *f = open_flash(mw);
-	if (!f) {
+	if (!len) {
+		return 1;
+	}
+	if (!flash_create(mw)) {
 		return 0;
 	}
-	uint8_t buf[FLASH_SECT_LEN];
-	uint8_t ok = !fseek(f, addr, SEEK_SET) && fread(buf, 1, len, f) == len;
-	if (ok) {
-		for (uint32_t i = 0; i < len; i++)
-		{
-			buf[i] = erase ? 0xFF : buf[i] & src[i];
-		}
-		ok = !fseek(f, addr, SEEK_SET) && fwrite(buf, 1, len, f) == len;
+	dst = mw->flash + addr;
+	for (i = 0; i < len; i++)
+	{
+		dst[i] &= src[i];
 	}
-	return fclose(f) == 0 && ok;
+	return flash_store(mw, addr, len);
+}
+
+static uint8_t flash_erase(megawifi *mw, uint32_t addr, uint32_t len)
+{
+	if (!flash_range(mw, addr, len)) {
+		return 0;
+	}
+	if (addr >= mw->flash_len) {
+		return 1;
+	}
+	if (len > mw->flash_len - addr) {
+		len = mw->flash_len - addr;
+	}
+	memset(mw->flash + addr, 0xFF, len);
+	return flash_store(mw, addr, len);
 }
 
 static void cmd_flash_write(megawifi *mw, uint32_t size)
 {
 	uint8_t *data = mw->transmit_buffer + 4;
-	if (size < 4) {
-		reply_status(mw, 0);
-		return;
-	}
-	uint32_t addr = read_be32(data);
-	reply_status(mw, flash_write(mw, addr, size - 4, data + 4, 0));
+	reply_status(mw, size >= 4 && flash_write(mw, read_be32(data), size - 4, data + 4));
 }
 
 static void cmd_flash_read(megawifi *mw)
 {
 	uint8_t *data = mw->transmit_buffer + 4;
 	uint32_t addr = read_be32(data);
-	uint16_t len = data[4] << 8 | data[5];
-	uint8_t buf[MAX_RECV_SIZE];
-	if (len > sizeof(buf) || !flash_read(mw, addr, len, buf)) {
+	uint32_t len = data[4] << 8 | data[5];
+	if (len > MAX_REPLY_DATA || !flash_range(mw, addr, len)) {
 		reply_status(mw, 0);
 		return;
 	}
 	start_reply(mw, CMD_OK);
-	mw_copy(mw, buf, len);
+	mw_copy(mw, mw->flash + addr, len);
 	end_reply(mw);
 }
 
 static void cmd_flash_erase(megawifi *mw)
 {
-	uint16_t sector = mw->transmit_buffer[4] << 8 | mw->transmit_buffer[5];
-	reply_status(mw, flash_write(mw, sector * FLASH_SECT_LEN, FLASH_SECT_LEN, NULL, 1));
+	uint32_t sector = mw->transmit_buffer[4] << 8 | mw->transmit_buffer[5];
+	reply_status(mw, flash_erase(mw, sector * FLASH_SECT_LEN, FLASH_SECT_LEN));
 }
 
 static void cmd_gamertag_set(megawifi *mw, uint32_t size)
@@ -728,6 +811,9 @@ static void cmd_tcp_con(megawifi *mw, uint32_t size)
 
 	// Should this be handled in a separate thread to avoid blocking emulation?
 	if (connect(s, res->ai_addr, res->ai_addrlen) != 0) {
+		err = errno;
+		socket_close(s);
+		errno = err;
 		goto err;
 	}
 
@@ -756,15 +842,13 @@ static void cmd_close(megawifi *mw)
 {
 	int channel = mw->transmit_buffer[4] - 1;
 
-	if (channel >= 15 || mw->sock_fds[channel] < 0) {
+	if (channel < 0 || channel >= 15 || mw->sock_fds[channel] < 0) {
 		start_reply(mw, CMD_ERROR);
 		end_reply(mw);
 		return;
 	}
 
-	socket_close(mw->sock_fds[channel]);
-	mw->sock_fds[channel] = -1;
-	mw->channel_state[channel] = SOCKST_NONE;
+	close_channel(mw, channel);
 	mw->channel_flags |= 1 << (channel + 1);
 	start_reply(mw, CMD_OK);
 	end_reply(mw);
@@ -774,7 +858,7 @@ static void cmd_udp_set(megawifi *mw)
 {
 	struct mw_addr_msg *addr = (struct mw_addr_msg*)(mw->transmit_buffer + 4);
 	unsigned int local_port, remote_port;
-	int s;
+	int s = -1;
 	struct addrinfo *raddr;
 	struct addrinfo hints;
 	struct sockaddr_in local;
@@ -840,6 +924,9 @@ static void cmd_udp_set(megawifi *mw)
 	return;
 
 err:
+	if (s >= 0) {
+		socket_close(s);
+	}
 	start_reply(mw, CMD_ERROR);
 	end_reply(mw);
 }
@@ -859,7 +946,7 @@ static void cmd_gamertag_get(megawifi *mw)
 static void cmd_hrng_get(megawifi *mw)
 {
 	uint16_t len = (mw->transmit_buffer[4]<<8) + mw->transmit_buffer[5];
-	if (len > (MAX_RECV_SIZE - 4)) {
+	if (len > MAX_REPLY_DATA) {
 		start_reply(mw, CMD_ERROR);
 		end_reply(mw);
 		return;
@@ -894,12 +981,22 @@ static void cmd_datetime(megawifi *mw)
 
 static void process_command(megawifi *mw)
 {
-	uint32_t command = mw->transmit_buffer[0] << 8 | mw->transmit_buffer[1];
-	uint32_t size = mw->transmit_buffer[2] << 8 | mw->transmit_buffer[3];
+	uint32_t command, size;
+	if (mw->transmit_bytes < 4) {
+		printf("MegaWiFi command frame of %u bytes has no header\n", (unsigned)mw->transmit_bytes);
+		return;
+	}
+	if (!reserve_reply(mw)) {
+		printf("MegaWiFi command dropped, earlier replies are still unread\n");
+		return;
+	}
+	/* strings sent without a terminator end with the frame */
+	mw->transmit_buffer[mw->transmit_bytes] = 0;
+	command = mw->transmit_buffer[0] << 8 | mw->transmit_buffer[1];
+	size = mw->transmit_buffer[2] << 8 | mw->transmit_buffer[3];
 	if (size > mw->transmit_bytes - 4) {
 		size = mw->transmit_bytes - 4;
 	}
-	int orig_receive_bytes = mw->receive_bytes;
 	switch (command)
 	{
 	case CMD_VERSION:
@@ -912,8 +1009,13 @@ static void process_command(megawifi *mw)
 		end_reply(mw);
 		break;
 	case CMD_ECHO:
-		mw->receive_bytes = mw->transmit_bytes;
-		memcpy(mw->receive_buffer, mw->transmit_buffer, mw->transmit_bytes);
+		if (size > MAX_REPLY_DATA) {
+			reply_status(mw, 0);
+			break;
+		}
+		start_reply(mw, CMD_OK);
+		mw_copy(mw, mw->transmit_buffer + 4, size);
+		end_reply(mw);
 		break;
 	case CMD_AP_SCAN:
 		cmd_ap_scan(mw);
@@ -959,10 +1061,9 @@ static void process_command(megawifi *mw)
 	case CMD_DEF_AP_CFG:
 		if (mw->transmit_buffer[4] < NUM_AP_CFGS) {
 			mw->config.default_ap = mw->transmit_buffer[4];
-			reply_status(mw, 1);
-		} else {
-			reply_status(mw, 0);
 		}
+		/* the firmware acknowledges an index it ignores too */
+		reply_status(mw, 1);
 		break;
 	case CMD_DEF_AP_CFG_GET:
 		start_reply(mw, CMD_OK);
@@ -976,19 +1077,14 @@ static void process_command(megawifi *mw)
 			break;
 		}
 		mw->module_state = STATE_READY;
+		mw->flags |= FLAG_ONLINE;
 		reply_status(mw, 1);
 		break;
 	}
 	case CMD_AP_LEAVE:
-		for (int i = 0; i < 15; i++)
-		{
-			if (mw->sock_fds[i] >= 0) {
-				socket_close(mw->sock_fds[i]);
-				mw->sock_fds[i] = -1;
-				mw->channel_state[i] = SOCKST_NONE;
-			}
-		}
+		close_all_channels(mw);
 		mw->module_state = STATE_IDLE;
+		mw->flags &= ~FLAG_ONLINE;
 		reply_status(mw, 1);
 		break;
 	case CMD_TCP_CON:
@@ -1159,8 +1255,26 @@ static void process_command(megawifi *mw)
 		//no firmware upgrades on offer
 		reply_status(mw, 1);
 		break;
+	case CMD_HTTP_URL_SET:
+	case CMD_HTTP_METHOD_SET:
+	case CMD_HTTP_CERT_QUERY:
+	case CMD_HTTP_CERT_SET:
+	case CMD_HTTP_HDR_ADD:
+	case CMD_HTTP_HDR_DEL:
+	case CMD_HTTP_OPEN:
+	case CMD_HTTP_FINISH:
+	case CMD_HTTP_CLEANUP:
+	case CMD_UPGRADE_PERFORM:
+	case CMD_GAME_ENDPOINT_SET:
+	case CMD_GAME_KEYVAL_ADD:
+	case CMD_GAME_REQUEST:
+		/* not emulated; the firmware answers these with an error when they fail */
+		reply_status(mw, 0);
+		break;
 	default:
-		printf("Unhandled MegaWiFi command %s(%d) with length %X\n", cmd_names[command], command, size);
+		printf("Unhandled MegaWiFi command %s(%u) with length %X\n",
+			command < sizeof(cmd_names) / sizeof(*cmd_names) && cmd_names[command] ? cmd_names[command] : "unknown",
+			(unsigned)command, (unsigned)size);
 		break;
 	}
 }
@@ -1217,7 +1331,7 @@ void *megawifi_write_b(uint32_t address, void *context, uint8_t value)
 			break;
 		case TX_LEN2:
 			mw->expected_bytes |= value;
-			mw->transmit_state = TX_PAYLOAD;
+			mw->transmit_state = mw->expected_bytes ? TX_PAYLOAD : TX_WAIT_ETX;
 			break;
 		case TX_PAYLOAD:
 			mw->transmit_buffer[mw->transmit_bytes++] = value;

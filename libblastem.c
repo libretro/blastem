@@ -891,6 +891,7 @@ static char *sram_file_dir, *sram_file_name;
 static void sram_view_setup(void);
 static void sram_view_first_frame(void);
 static void sram_view_export(void);
+static char *bram_path(const char *name);
 static void bram_setup(void);
 static void bram_save_if_changed(uint8_t now);
 static void bram_close(void);
@@ -1394,20 +1395,10 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
 }
 
 //A MegaWiFi cartridge's module keeps its settings and flash next to the game's
-//other saves, the frontend's save directory if it has one.
+//.srm, under the same name.
 static void set_megawifi_storage(void)
 {
-	const char *save_dir = NULL;
-	if (!retro_environment(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &save_dir) || !save_dir || !*save_dir) {
-		save_dir = media.dir;
-	}
-	if (!save_dir || !media.name) {
-		megawifi_set_storage_prefix(NULL);
-		return;
-	}
-	char *prefix = path_append(save_dir, media.name);
-	megawifi_set_storage_prefix(prefix);
-	free(prefix);
+	megawifi_set_storage_prefix(sram_file_name ? bram_path(sram_file_name) : NULL);
 }
 
 static bool load_game(const struct retro_game_info *game)
@@ -1493,7 +1484,6 @@ static bool load_game(const struct retro_game_info *game)
 		fatal_recover_valid = 0;
 		return 0;
 	}
-	set_megawifi_storage();
 	current_system = alloc_config_system(stype, &media, 0, 0);
 	fatal_recover_valid = 0;
 	if (!current_system) {
@@ -1520,6 +1510,7 @@ static bool load_game(const struct retro_game_info *game)
 		sram_file_name = basename_no_extension(outer);
 		free(outer);
 	}
+	set_megawifi_storage();
 	sram_view_setup();
 	bram_setup();
 	//only a disc can be swapped
@@ -1555,6 +1546,7 @@ RETRO_API void retro_unload_game(void)
 	bram_close();
 	current_system->free_context(current_system);
 	current_system = NULL;
+	megawifi_set_storage_prefix(NULL);
 	free(sram_view);
 	sram_view = NULL;
 	sram_view_size = 0;
