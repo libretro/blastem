@@ -156,10 +156,14 @@ core: $(OBJ)
 	$(MAKE) $(target) OS=$(OS) CC="$(CC)" AR="$(AR)" CPU=$(ABI) LIBRETRO=$(LIBRETRO) $(CORE_ARGS)
 	cp -v $(target) $(libname)
 
+#The MegaWiFi module's test, see megawifi_test.c
+megawifi_test:
+	$(MAKE) $@$(if $(filter Windows,$(OS)),.exe) OS=$(OS) CC="$(CC)" AR="$(AR)" CPU=$(ABI) LIBRETRO=$(LIBRETRO) $(CORE_ARGS)
+
 install: $(libname)
 	install -Dp -m755 $(libname) $(DESTDIR)$(prefix)/lib/libretro/$(libname)
 
-.PHONY: clean
+.PHONY: clean megawifi_test
 
 clean:
 	make clean

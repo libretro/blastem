@@ -48,7 +48,7 @@ endif
 GLEW32S_LIB:=$(GLEW_PREFIX)/lib/Release/$(GLUDIR)/glew32s.lib
 CFLAGS:=-std=gnu99 -Wreturn-type -Werror=return-type -Werror=implicit-function-declaration -Wpointer-arith -Werror=pointer-arith
 LDFLAGS:=-lm -lmingw32 -lws2_32 -lcomdlg32 -lole32 -mwindows
-ifneq ($(MAKECMDGOALS),libblastem.dll)
+ifeq (,$(filter libblastem.dll megawifi_test.exe,$(MAKECMDGOALS)))
 CFLAGS+= -I"$(SDL2_PREFIX)/include/$(SDL_UPPER)" -I"$(GLEW_PREFIX)/include" -DGLEW_STATIC
 LDFLAGS+= $(GLEW32S_LIB) -L"$(SDL2_PREFIX)/lib" -l$(SDL_UPPER)main -l$(SDL_UPPER) -lopengl32 -lglu32
 endif
@@ -100,7 +100,7 @@ FONT:=nuklear_ui/font_web.o
 Z80_DISPATCH:=call
 else #CPU=wasm
 FONT:=nuklear_ui/font.o
-ifeq (,$(filter libblastem.$(SO) libblastem.a,$(MAKECMDGOALS)))
+ifeq (,$(filter libblastem.$(SO) libblastem.a megawifi_test$(EXE),$(MAKECMDGOALS)))
 CHOOSER:=nuklear_ui/filechooser_gtk.o
 GTKFLAGS:=$(shell pkg-config --cflags gtk+-3.0 2>/dev/null)
 ifeq ($(GTKFLAGS),)
@@ -169,7 +169,7 @@ endif #Darwin
 CFLAGS+= -I$(SDL_INCLUDE_PATH)
 
 else #PORTABLE
-ifneq (,$(filter libblastem.$(SO) libblastem.a,$(MAKECMDGOALS)))
+ifneq (,$(filter libblastem.$(SO) libblastem.a megawifi_test$(EXE),$(MAKECMDGOALS)))
 LDFLAGS:=-lm
 else
 CFLAGS:=$(shell pkg-config --cflags-only-I $(LIBS)) $(CFLAGS)
@@ -350,6 +350,7 @@ endif
 DISOBJS:=dis.o disasm.o backend.o 68kinst.o tern.o vos_program_module.o util.o
 ZDISOBJS:=zdis.o z80inst.o tern.o util.o
 MTESTOBJS:=trans.o serialize.o $(M68KOBJS) $(TRANSOBJS) util.o
+MWTESTOBJS:=megawifi_test.o megawifi.o $(NET) util.o tern.o
 ZTESTOBJS:=ztestrun.o serialize.o $(Z80OBJS) $(TRANSOBJS) util.o
 CPMOBJS:=blastcpm.o util.o serialize.o $(Z80OBJS) $(TRANSOBJS)
 UPD78K2RUNOBJS:=upd78k2.o upd78k2run.o util.o backend.o tern.o
@@ -401,6 +402,7 @@ endif
 -include $(SH2DISOBJS:%.o=$(OBJDIR)/%.d)
 -include $(OBJDIR)/trans.d
 -include $(OBJDIR)/ztestrun.d
+-include $(MWTESTOBJS:%.o=$(LIBOBJDIR)/%.d)
 -include $(OBJDIR)/blastcpm.d
 
 $(OBJDIR) :
@@ -429,6 +431,10 @@ endif
 
 libblastem.$(SO) : $(LIBOBJS:%.o=$(LIBOBJDIR)/%.o) link.T
 	$(CC) -shared -fPIC -o $@ $(filter %.o,$^) $(LDFLAGS) $(LIBLDFLAGS)
+
+#Drives the emulated MegaWiFi module; run by hand, see megawifi_test.c
+megawifi_test$(EXE) : $(MWTESTOBJS:%.o=$(LIBOBJDIR)/%.o)
+	$(CC) -o $@ $^ $(LDFLAGS)
 
 #Static frontends (emscripten) link the core into the frontend executable, so
 #they take an archive rather than a shared library.

@@ -49,6 +49,7 @@ struct genesis_context {
 	void            *expansion;
 	s32x            *mars;
 	void            *extra;
+	void            (*extra_free)(void *extra);
 	uint8_t         *save_storage;
 	void            *mapper_temp;
 	eeprom_map      *eeprom_map;

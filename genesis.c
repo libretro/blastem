@@ -2389,6 +2389,9 @@ static void free_genesis(system_header *system)
 		ym_free(gen->ym);
 	}
 	psg_free(gen->psg);
+	if (gen->extra_free) {
+		gen->extra_free(gen->extra);
+	}
 	free(gen->header.save_dir);
 	free_rom_info(&gen->header.info);
 	free(gen->lock_on);

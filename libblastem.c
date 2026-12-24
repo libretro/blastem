@@ -15,6 +15,7 @@
 #include "sms.h"
 #include "cdimage.h"
 #include "vfs_file.h"
+#include "megawifi.h"
 #include "media_file.h"
 #include "cdd_mcu.h"
 
@@ -890,6 +891,7 @@ static char *sram_file_dir, *sram_file_name;
 static void sram_view_setup(void);
 static void sram_view_first_frame(void);
 static void sram_view_export(void);
+static char *bram_path(const char *name);
 static void bram_setup(void);
 static void bram_save_if_changed(uint8_t now);
 static void bram_close(void);
@@ -1392,6 +1394,13 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game)
 	return 0;
 }
 
+//A MegaWiFi cartridge's module keeps its settings and flash next to the game's
+//.srm, under the same name.
+static void set_megawifi_storage(void)
+{
+	megawifi_set_storage_prefix(sram_file_name ? bram_path(sram_file_name) : NULL);
+}
+
 static bool load_game(const struct retro_game_info *game)
 {
 	serialize_size_cache = 0;
@@ -1501,6 +1510,7 @@ static bool load_game(const struct retro_game_info *game)
 		sram_file_name = basename_no_extension(outer);
 		free(outer);
 	}
+	set_megawifi_storage();
 	sram_view_setup();
 	bram_setup();
 	//only a disc can be swapped
@@ -1536,6 +1546,7 @@ RETRO_API void retro_unload_game(void)
 	bram_close();
 	current_system->free_context(current_system);
 	current_system = NULL;
+	megawifi_set_storage_prefix(NULL);
 	free(sram_view);
 	sram_view = NULL;
 	sram_view_size = 0;
